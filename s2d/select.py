@@ -67,6 +67,15 @@ def to_specs(sel):
                              name=json.dumps(c["key"]), angle=a["ang"] if "ang" in a else next_angle(view), text="R<>",
                              outside="ang" in a and c["srcs"] <= {"radius_convex"},
                              inside="ang" in a and c["srcs"] <= {"radius_concave"}))
+    # the same span measured twice (candidates whose values differ only by rounding) is drawn once
+    uniq = []
+    for d in lin:
+        k = 0 if d["kind"] == "h" else 1
+        lo, hi = sorted((d["p1"][k], d["p2"][k])); tol = max(0.02, 2e-4 * d["value"])
+        if not any(u["view"] == d["view"] and u["kind"] == d["kind"] and abs(u["_lo"] - lo) < tol
+                   and abs(u["_hi"] - hi) < tol for u in uniq):
+            uniq.append(dict(d, _lo=lo, _hi=hi))
+    lin = [{k_: v_ for k_, v_ in d.items() if k_ not in ("_lo", "_hi")} for d in uniq]
     # stack linear dims in tiers per (view, side): shortest closest to the part
     groups = {}
     for d in lin:

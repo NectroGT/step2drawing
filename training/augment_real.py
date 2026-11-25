@@ -7,7 +7,7 @@ Writes OUT_DIR/parts/<id>/model.step + labels.json, OUT_DIR/manifest.jsonl, OUT_
 """
 import argparse, itertools, json, os, random, sys, csv
 from multiprocessing import Pool
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # repo root, for s2d
 
 AX = "xyz"
 SCALES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
@@ -74,7 +74,7 @@ def map_labels(C_new, keep, perm, signs, s, ext_orig):
 
 def work(job):
     import cadquery as cq
-    from features import extract, candidates, feature_rows
+    from s2d.features import extract, candidates, feature_rows
     pid, oi, s, src_step, keep, out_dir, write_step = job
     perm, signs = orientations()[oi]
     vid = f"{pid}__o{oi:02d}_s{str(s).replace('.', 'p')}"

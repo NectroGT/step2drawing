@@ -38,17 +38,95 @@ def safe(s):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", s).strip("_")[:40] or "part"
 
 
-def group_parts(named, unit_mm):
-    """Unique parts by geometry (+ name). Returns list of dict(name, solids, skipped_reason)."""
-    groups = collections.OrderedDict()
-    for name, s in named:
+class _Shape:
+    """Rotation-invariant fingerprint of a solid, plus what's needed to test two solids for congruence."""
+
+    def __init__(self, s):
+        from OCP.GProp import GProp_GProps
+        from OCP.BRepGProp import BRepGProp
+        p = GProp_GProps(); BRepGProp.VolumeProperties_s(s.wrapped, p)
+        c = p.CentreOfMass(); m = p.MatrixOfInertia()
+        self.s = s
+        self.c = np.array([c.X(), c.Y(), c.Z()])
+        I = np.array([[m.Value(i, j) for j in (1, 2, 3)] for i in (1, 2, 3)])
+        self.eig, self.E = np.linalg.eigh(I)
+        self.v = np.array([v.toTuple() for v in s.Vertices()]).reshape(-1, 3) - self.c
         bb = s.BoundingBox()
-        v = s.Volume()
-        vkey = float(f"{v:.4g}")                          # identical parts differ only by float noise
-        key = (name, vkey, tuple(sorted(round(d, 2) for d in (bb.xlen, bb.ylen, bb.zlen))), len(s.Faces()))
-        groups.setdefault(key, []).append(s)
+        self.size = max(bb.DiagonalLength, 1e-9)
+        self.vol, self.area, self.nf = s.Volume(), s.Area(), len(s.Faces())
+
+    def _overlaps(self, o, R):
+        """Moved onto o by rotation R (about the centres of mass), does this solid fill o completely?"""
+        from OCP.gp import gp_Trsf
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+        t = o.c - R @ self.c
+        tr = gp_Trsf()
+        tr.SetValues(*R[0], t[0], *R[1], t[1], *R[2], t[2])
+        try:
+            moved = cq.Shape.cast(BRepBuilderAPI_Transform(self.s.wrapped, tr, True).Shape())
+            return abs(moved.intersect(o.s).Volume() - o.vol) <= 1e-4 * o.vol
+        except Exception:
+            return False
+
+    def same(self, o):
+        tol = 1e-4 * self.size
+        rel = lambda a, b: abs(a - b) <= 1e-4 * max(abs(a), abs(b), 1e-12)
+        if self.nf != o.nf or not rel(self.vol, o.vol) or not rel(self.area, o.area):
+            return False
+        if not all(rel(a, b) for a, b in zip(self.eig, o.eig)):
+            return False
+        e = self.eig / max(self.eig.max(), 1e-12)
+        if min(e[1] - e[0], e[2] - e[1]) < 1e-3:
+            return True                       # axisymmetric / cubic inertia: principal axes are ambiguous, invariants match
+        rots = []
+        for sg in ((1, 1, 1), (1, 1, -1), (1, -1, 1), (1, -1, -1), (-1, 1, 1), (-1, 1, -1), (-1, -1, 1), (-1, -1, -1)):
+            R = o.E @ np.diag(sg) @ self.E.T
+            if np.linalg.det(R) > 0:              # proper rotations only: a mirror image is a different part
+                rots.append(R)
+        if len(self.v) and len(self.v) == len(o.v):   # fast path: vertices line up
+            for R in rots:
+                if np.linalg.norm((self.v @ R.T)[:, None, :] - o.v[None, :, :], axis=2).min(axis=1).max() <= tol:
+                    return True
+        # vertices can sit differently on curved faces (seams), so settle it with the solids themselves
+        return any(self._overlaps(o, R) for R in rots)
+
+
+def _merged_name(names):
+    names = list(dict.fromkeys(n for n in names if n))
+    if len(names) <= 1:
+        return names[0] if names else ""
+    pre = os.path.commonprefix(names)
+    suf = os.path.commonprefix([n[len(pre):][::-1] for n in names])[::-1]      # e.g. "_(placeholder)" shared by L/R copies
+    while suf and not all(n[:len(n) - len(suf)][-1:] in " _-" for n in names):
+        suf = suf[1:]                                                          # start the shared ending at a separator
+    pre = re.sub(r"[\s_\-+.(]+$", "", pre)
+    suf = re.sub(r"^[\s_\-+.)]+", "", suf)
+    if len(pre) >= 3:
+        if len(suf) >= 3:
+            return f"{pre} {'(' if suf.endswith(')') and not suf.startswith('(') else ''}{suf}"
+        return pre
+    return " / ".join(names)[:60]
+
+
+def group_parts(named, unit_mm):
+    """Unique parts by geometry: congruent solids (same shape in any position or rotation) are one part,
+    whatever their instance names; mirror-image (handed) parts stay separate.
+    Returns list of dict(name, solids, skipped_reason)."""
+    reps, members = [], []                        # one _Shape per group, and its (name, solid) list
+    for name, s in named:
+        sh = _Shape(s)
+        for k, r in enumerate(reps):
+            if r.same(sh):
+                members[k].append((name, s)); break
+        else:
+            reps.append(sh); members.append([(name, s)])
+    groups = collections.OrderedDict()
+    for mem in members:
+        s0 = mem[0][1]; bb = s0.BoundingBox()
+        dims = tuple(sorted(round(d, 2) for d in (bb.xlen, bb.ylen, bb.zlen)))
+        groups[(_merged_name([n for n, _ in mem]), id(mem), dims, len(s0.Faces()))] = [s for _, s in mem]
     out = []
-    for (name, vol, dims, nf), sols in groups.items():
+    for (name, _, dims, nf), sols in groups.items():
         vol = sum(x.Volume() for x in sols) / len(sols)
         thin = dims[0] < 0.2 / unit_mm                       # glue layers, foils, coatings (<0.2 mm)
         out.append(dict(name=name, solids=sols, volume=vol, dims=dims, faces=nf,
@@ -84,49 +162,6 @@ def describe(F, dims):
     return d + (", " + ", ".join(holes[:2]) if holes else "")
 
 
-def complete_features(F, C, keep):
-    """Drafting rules applied after the model: a dimensioned pocket gets length, width and depth, and a
-    flat that covers much of the part (a base plate) gets its thickness."""
-    from s2d.features import rv
-    idx = {tuple(c["key"]): i for i, c in enumerate(C)}
-    added = []
-
-    def take(key, why=""):
-        i = idx.get(key)
-        if i is not None and not keep[i]:
-            keep[i] = True; added.append(list(key) + [why])
-
-    big = max(F["ext"].values())
-    for fl in F.get("floors", []):
-        if fl["area"] < 0.01 * big * big:
-            continue
-        a = fl["axis"]; o = [t for t in "xyz" if t != a]
-        sizes = [("lin", t, rv(fl["hi"][t] - fl["lo"][t])) for t in o
-                 if 0.05 < fl["hi"][t] - fl["lo"][t] < F["ext"][t] - 0.05]
-        d_ = fl.get("depth", 0.0)
-        if len(sizes) == 2 and 0.1 * min(k[2] for k in sizes) <= d_ < min(k[2] for k in sizes):   # a real pocket floor
-            if any(keep[idx[k]] and "pocket_size" in C[idx[k]]["srcs"] for k in sizes if k in idx):
-                for k in sizes + [("lin", a, rv(d_))]:
-                    take(k, f"pocket {a}={rv(fl['level'])} {[x[2] for x in sizes]} depth {rv(d_)}")
-    # a big flat (base plate top), possibly split into strips at the same height: its height from the
-    # nearer outside face
-    tot = {}
-    for fl in F.get("floors", []):
-        k = (fl["axis"], rv(fl["level"]))
-        tot[k] = tot.get(k, 0.0) + fl["area"]
-    for (a, lv), area in tot.items():
-        foot = 1.0
-        for t in "xyz":
-            if t != a:
-                foot *= F["ext"][t]
-        turned = any(g["full"] and g["axis"] == a and g["dia"] >= 0.5 * max(F["ext"][t] for t in "xyz" if t != a)
-                     for g in F["cyl"])
-        near = min(lv - F["bmin"][a], F["bmax"][a] - lv)
-        if area >= 0.5 * foot and near <= 0.35 * F["ext"][a] and not turned:
-            take(("lin", a, rv(min(lv - F["bmin"][a], F["bmax"][a] - lv))), f"plate {a}={lv} area {round(area)}/{round(foot)}")
-    return keep, added
-
-
 def draw_part(solid, name, unit, M, folder):
     solid, turned = orient(solid)
     shape = cq.Workplane().add(solid)
@@ -144,7 +179,6 @@ def draw_part(solid, name, unit, M, folder):
             keep[i] = True; forced.append(c["key"])
     if "src_angle" not in M["features"]:
         keep = [k and c["kind"] != "ang" and "incl_corner" not in c["srcs"] for c, k in zip(C, keep)]
-    keep, completed = complete_features(F, C, keep)
     sel = drop_redundant([c for c, k in zip(C, keep) if k])
     uniq = []                                        # same callout twice from rounding noise (75 vs 75.001)
     for c in sel:
@@ -183,31 +217,26 @@ def draw_part(solid, name, unit, M, folder):
     cq.exporters.export(shape, os.path.join(folder, "part.step"))
     info = dict(n_candidates=len(C), n_selected=len(sel), n_rule_dims=n_rule,
                 selected=[dict(key=c["key"], prob=round(float(p), 3)) for c, p in zip(C, prob) if c in sel],
-                forced_hole_dia=forced, completed=completed, turned=turned, complex=len(C) > 120)
+                forced_hole_dia=forced, turned=turned, complex=len(C) > 120)
     json.dump(info, open(os.path.join(folder, "selected.json"), "w"), indent=1)
     return F, info
 
 
 def package_pdf(sheets, pdf_path, title, unit):
-    import matplotlib; matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.backends.backend_pdf import PdfPages
+    """A3 drawing package, plotted like a CAD export: each sheet at the scale in its title block, line weights
+    by layer, real dash patterns and real text (s2d.pdfout)."""
     from ezdxf import recover
-    from ezdxf.addons.drawing import RenderContext, Frontend
-    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-    from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy, ColorPolicy
-    W, H = A3[0] / 25.4, A3[1] / 25.4
-    cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
+    from matplotlib.backends.backend_pdf import PdfPages
+    from s2d.drawing import DOCS
+    from s2d.pdfout import sheet_figure, _setup
+    plt = _setup()
     with PdfPages(pdf_path) as pdf:
         for n, (path, label) in enumerate(sheets, 1):
-            from s2d.drawing import DOCS
             doc = DOCS.pop(os.path.abspath(path), None) or recover.readfile(path)[0]
-            fig = plt.figure(figsize=(W, H)); ax = fig.add_axes([0.03, 0.05, 0.94, 0.9])
-            Frontend(RenderContext(doc), MatplotlibBackend(ax), config=cfg).draw_layout(doc.modelspace(), finalize=True)
-            fig.set_size_inches(W, H); ax.set_position([0.03, 0.05, 0.94, 0.9]); ax.set_aspect("equal", adjustable="datalim")
-            fig.text(0.03, 0.965, label, fontsize=14, weight="bold")
-            fig.text(0.97, 0.022, f"{title}  ·  Sheet {n} of {len(sheets)}  ·  Units: {unit.upper()}  ·  Scale: NTS",
-                     ha="right", fontsize=9, color="#444")
+            fig = sheet_figure(doc)
+            fig.text(0.012, 0.006, label, fontsize=7, color="#444", family="DejaVu Sans")
+            fig.text(0.988, 0.006, f"{title}  ·  Sheet {n} of {len(sheets)}", ha="right", fontsize=7, color="#444",
+                     family="DejaVu Sans")
             pdf.savefig(fig); plt.close(fig)
         pdf.infodict()["Title"] = f"{title} drawings"
 

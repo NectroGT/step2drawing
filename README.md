@@ -71,7 +71,7 @@ For each STEP file, in `<output>/<file name>/`:
 - **Complex parts** (more than 120 candidate dimensions, flagged in the output) need manual cleanup.
 - **Tolerances, material and GD&T** in the title block are placeholders.
 - **Parts must be axis-aligned.** Features that aren't along X, Y or Z are ignored.
-- **Scale:** the PDFs are fitted to A3, so the scale is "NTS". Read values from the dimensions; don't measure the paper.
+- **Scale:** each sheet of the drawing set is printed on A3 at a standard scale (1:1, 1:2, 2:1, 1:5 ...), the one its title block states, with CAD line weights (0.5 mm edges, 0.25 mm dashed hidden lines, 0.18 mm dimensions) and real, searchable text. The one-sheet PDF fits each part into its cell, so it says "NTS". Read values from the dimensions anyway.
 
 Speed: a small assembly takes about 10 s; a 130-solid machine base about 3 minutes.
 

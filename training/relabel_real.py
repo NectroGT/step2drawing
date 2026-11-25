@@ -5,8 +5,8 @@ python relabel_real.py LABELS.json REAL_PARTS_DIR AUG_DIR
 """
 import sys, os, json
 import pandas as pd, cadquery as cq
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from features import extract, candidates
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # repo root, for s2d
+from s2d.features import extract, candidates
 
 AX = "xyz"
 POSITIONAL = {"hole_pos", "level_pos", "incl_corner", "pocket_pos", "arc_pos"}

@@ -15,6 +15,8 @@ def _place(src_path, tdoc, box, label, pad=4.0, label_h=3.0):
     smsp = sdoc.modelspace()
     for d in list(smsp.query("DIMENSION")):      # explode so nothing depends on dimension styles/blocks
         d.explode()
+    for e in list(smsp.query("POINT")):          # dimension definition points (a big radius's far-off centre)
+        smsp.delete_entity(e)
     ext = ezdxf.bbox.extents(smsp)
     x0, y0, x1, y1 = box
     w, h = (x1 - x0) - 2 * pad, (y1 - y0) - 2 * pad - label_h * 1.8
@@ -73,26 +75,18 @@ def compose(cells, out_dxf, sheet=(420, 297), parts=(), title_lines=(), table_bo
 
 
 def render(dxf_path, pdf_path=None, png_path=None, sheet=(420, 297), dpi=150):
-    import matplotlib; matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from ezdxf.addons.drawing import RenderContext, Frontend
-    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-    from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy, ColorPolicy
+    """Plot a sheet (paper-mm drawing on `sheet`, or a model-space drawing fitted when sheet is None)."""
+    from s2d.pdfout import sheet_figure, _setup
+    plt = _setup()
     doc = ezdxf.readfile(dxf_path)
-    cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK, lineweight_scaling=0.6)
-    if sheet is None:                     # fit the drawing's own extents (model-space drawings)
-        ext = bbox.extents(doc.modelspace())
+    if sheet is None:
+        ext = bbox.extents(e for e in doc.modelspace() if e.dxftype() != "DIMENSION")
         x0, y0, x1, y1 = ext.extmin.x, ext.extmin.y, ext.extmax.x, ext.extmax.y
-        pad = 0.01 * max(x1 - x0, y1 - y0)
-        x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
-        W = 16.0; H = W * (y1 - y0) / (x1 - x0)
-    else:
-        x0, y0, x1, y1 = 0, 0, sheet[0], sheet[1]
-        W, H = sheet[0] / 25.4, sheet[1] / 25.4
-    fig = plt.figure(figsize=(W, H)); ax = fig.add_axes([0, 0, 1, 1])
-    Frontend(RenderContext(doc), MatplotlibBackend(ax), config=cfg).draw_layout(doc.modelspace(), finalize=True)
-    fig.set_size_inches(W, H); ax.set_position([0, 0, 1, 1])
-    ax.set_xlim(x0, x1); ax.set_ylim(y0, y1); ax.set_aspect("equal")
+        pad = 0.01 * max(x1 - x0, y1 - y0); x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+        k = 406.4 / (x1 - x0)
+        fig = sheet_figure(doc, k=k, page=((x1 - x0) * k, (y1 - y0) * k), extents=(x0, y0, x1, y1))
+    else:                                 # paper units already: plot 1:1 on the sheet
+        fig = sheet_figure(doc, k=1.0, page=sheet, extents=(0, 0, sheet[0], sheet[1]))
     if pdf_path: fig.savefig(pdf_path)
     if png_path: fig.savefig(png_path, dpi=dpi, facecolor="white")
     plt.close(fig)

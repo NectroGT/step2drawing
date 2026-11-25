@@ -120,18 +120,25 @@ def make_assembly_drawing(items, dxf_path, png_path=None, title="ASSEMBLY", unit
     ext = ezdxf.bbox.extents(msp)
     m = 4 * th
     rowh = 2.0 * th
-    cols = [("ITEM", 6), ("QTY", 6), ("PART NAME", 16), ("DESCRIPTION / SIZE", 26)]
+    # columns wide enough for the longest entry (this font plots ~0.8 x its height per character)
+    wname = max([len("PART NAME")] + [len(it["name"]) for it in items]) * 0.8 * 0.8 + 1.5
+    wdesc = max([len("DESCRIPTION / SIZE")] + [len(it["desc"]) for it in items]) * 0.8 * 0.8 + 1.5
+    cols = [("ITEM", 6), ("QTY", 6), ("PART NAME", max(16, wname)), ("DESCRIPTION / SIZE", max(26, wdesc))]
     tw = sum(w for _, w in cols) * th
     nrows = len(items) + 1
     X1 = ext.extmax.x + m
     X0 = min(ext.extmin.x - m, X1 - tw - 6 * th)
     Y0 = ext.extmin.y - m - (nrows * rowh + 8 * th)
     Y1 = ext.extmax.y + m
+    from s2d.pdfout import plot_scale, scale_text
+    PS, k_paper = plot_scale(X1 - X0, Y1 - Y0, {"inch": 25.4, "cm": 10.0, "m": 1000.0, "foot": 304.8}.get(units, 1.0),
+                             1.0, text_h=th)
+    doc.header["$USERR1"] = k_paper          # paper mm per drawing unit: the PDF plot uses the stated scale
     msp.add_lwpolyline([(X0, Y0), (X1, Y0), (X1, Y1), (X0, Y1)], close=True, dxfattribs={"layer": "BORDER"})
     # title block
     tbh = 6 * th; tx = X1 - tw
     msp.add_lwpolyline([(tx, Y0), (X1, Y0), (X1, Y0 + tbh), (tx, Y0 + tbh)], close=True, dxfattribs={"layer": "BORDER"})
-    for i, s in enumerate([f"{title}   ASSEMBLY DRAWING", f"UNITS: {units.upper()}   SCALE: NTS   THIRD ANGLE PROJECTION",
+    for i, s in enumerate([f"{title}   ASSEMBLY DRAWING", f"UNITS: {units.upper()}   SCALE: {scale_text(PS)}   THIRD ANGLE PROJECTION",
                            f"SHEET {sheet}   DIMENSIONS: OVERALL ONLY"]):
         msp.add_text(s, height=th * 0.9, dxfattribs={"layer": "TEXT"}).set_placement(
             (tx + th, Y0 + tbh - (i + 1) * 1.8 * th), align=TextEntityAlignment.BOTTOM_LEFT)
@@ -150,14 +157,9 @@ def make_assembly_drawing(items, dxf_path, png_path=None, title="ASSEMBLY", unit
         y += rowh
     doc.saveas(dxf_path)
 
-    if png_path:
-        import matplotlib; matplotlib.use("Agg")
+    if png_path:                       # preview: same plot as the PDF, fitted
+        from s2d.pdfout import sheet_figure
         import matplotlib.pyplot as plt
-        from ezdxf.addons.drawing import RenderContext, Frontend
-        from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-        from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy, ColorPolicy
-        cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
-        W, H = X1 - X0, Y1 - Y0
-        fig = plt.figure(figsize=(16, 16 * H / W)); ax = fig.add_axes([0, 0, 1, 1])
-        Frontend(RenderContext(doc), MatplotlibBackend(ax), config=cfg).draw_layout(msp, finalize=True)
+        kp = 406.4 / (X1 - X0)
+        fig = sheet_figure(doc, k=kp, page=((X1 - X0) * kp, (Y1 - Y0) * kp), extents=(X0, Y0, X1, Y1))
         fig.savefig(png_path, dpi=110, facecolor="white"); plt.close(fig)
