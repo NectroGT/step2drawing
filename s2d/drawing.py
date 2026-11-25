@@ -55,6 +55,9 @@ from OCP.HLRAlgo import HLRAlgo_Projector
 from OCP.gp import gp_Ax2, gp_Pnt, gp_Dir
 from OCP.BRepLib import BRepLib
 
+VIEW_NAMES = {"front": "FRONT VIEW", "top": "TOP VIEW", "right": "RIGHT VIEW", "iso": "ISOMETRIC VIEW"}
+LABEL_ROOM = 2.4                 # text heights left under each view for its name
+
 # view direction (towards viewer) and x direction of the 2D view
 VIEWS = {
     "front": ((0, -1, 0), (1, 0, 0)),   # 2D = (x, z)
@@ -234,15 +237,19 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     proj = _projected(shape0)
     if SCL != 1:
         proj = {v: ([_scale_geom(g, SCL) for g in vg], [_scale_geom(g, SCL) for g in hg]) for v, (vg, hg) in proj.items()}
-    bb = {v: bbox2d(proj[v][0] + proj[v][1]) for v in VIEWS}
+    # views left out (a turned part's side view repeats its front view)
+    views = [v for v in VIEWS if v not in part.get("skip_views", ())]
+    bb = {v: bbox2d(proj[v][0] + proj[v][1]) for v in views}
 
     # third-angle layout: top above front, right to the right of front, iso top-right
     off = {"front": (0.0, 0.0)}
     off["top"] = (0.0, bb["front"][3] - bb["top"][1] + gap)
-    off["right"] = (bb["front"][2] - bb["right"][0] + gapx, 0.0)
+    if "right" in bb:
+        off["right"] = (bb["front"][2] - bb["right"][0] + gapx, 0.0)
     off["iso"] = (bb["front"][2] - bb["iso"][0] + gapx, bb["front"][3] - bb["iso"][1] + gap)
     for v_, (dx_, dy_) in shift.items():          # extra room found necessary on an earlier pass
-        off[v_] = (off[v_][0] + dx_, off[v_][1] + dy_)
+        if v_ in off:
+            off[v_] = (off[v_][0] + dx_, off[v_][1] + dy_)
     # align top view x-extents with front, right view z with front (same projection => automatic)
 
     doc = ezdxf.new("R2010", setup=True)
@@ -253,7 +260,8 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                                 ("TEXT", 7, "CONTINUOUS", 25), ("BORDER", 7, "CONTINUOUS", 50)]:
         doc.layers.add(name, color=color, linetype=lt, lineweight=lw)
     msp = doc.modelspace()
-    ds = dict(dimtxt=th, dimasz=th * 0.9, dimexo=th * 0.4, dimexe=th * 0.5, dimgap=th * 0.35,
+    # closed filled arrowheads (dimblk "" with no tick size), as on most mechanical drawings
+    ds = dict(dimblk="", dimblk1="", dimblk2="", dimldrblk="", dimtsz=0, dimtxt=th, dimasz=th * 0.9, dimexo=th * 0.4, dimexe=th * 0.5, dimgap=th * 0.35,
               dimdec=2, dimzin=8, dimdsep=ord('.'), dimlfac=1.0 / SCL, dimtih=1, dimtoh=1, dimclrd=5, dimclre=5, dimclrt=7)
 
     def _drop(dr):
@@ -265,8 +273,9 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     def T(view, p):
         o = off[view]; return (p[0] + o[0], p[1] + o[1])
 
-    for v in VIEWS:
-        for layer, geoms in (("VISIBLE", proj[v][0]), ("HIDDEN", proj[v][1])):
+    for v in views:
+        # the 3D view shows the part's shape at a glance: without hidden lines, as on most drawings
+        for layer, geoms in (("VISIBLE", proj[v][0]), ("HIDDEN", proj[v][1] if v != "iso" else [])):
             for g in geoms:
                 a = {"layer": layer}
                 if g[0] == "line":
@@ -481,7 +490,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
     def _segs(which):                                   # part edges as segments (sheet coordinates)
         out_ = []
-        for gv in VIEWS:
+        for gv in views:
             for g in proj[gv][which]:
                 pts = [g[1], g[2]] if g[0] == "line" else (
                     [(g[1][0] + g[2] * math.cos(t_ * math.pi / 8), g[1][1] + g[2] * math.sin(t_ * math.pi / 8)) for t_ in range(17)]
@@ -566,7 +575,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     # fixed-position dimensions first (their extension lines cannot move), movable callouts last
     order = {"h": 0, "v": 0, "ang": 1, "rad": 2, "dia": 2}
     view_boxes = [(bb[gv][0] + off[gv][0], bb[gv][1] + off[gv][1], bb[gv][2] + off[gv][0], bb[gv][3] + off[gv][1])
-                  for gv in VIEWS]
+                  for gv in views]
     for dm in sorted(part["dims"], key=lambda d: order.get(d["kind"], 3)):
         best = None
         free_text = dm.get("outside") or (dm["kind"] == "dia" and len((dm.get("text") or "<>").replace("Ø<>", "<>")) > 8)
@@ -615,13 +624,16 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     # keep every view's dimensions clear of the other views: grow the gaps and lay the sheet out again
     g_ = 1.5 * th
     grp = {}
-    for gv in VIEWS:
+    for gv in views:
         X = [bb[gv][0] + off[gv][0], bb[gv][1] + off[gv][1], bb[gv][2] + off[gv][0], bb[gv][3] + off[gv][1]]
         for q in by_view.get(gv, []):
             X = [min(X[0], q[0]), min(X[1], q[1]), max(X[2], q[2]), max(X[3], q[3])]
+        X[1] -= LABEL_ROOM * th                  # the view's name goes underneath
         grp[gv] = X
     need = {}
     def hit(a, b):
+        if a not in grp or b not in grp:
+            return False
         return grp[a][0] < grp[b][2] + g_ and grp[b][0] < grp[a][2] + g_ and grp[a][1] < grp[b][3] + g_ and grp[b][1] < grp[a][3] + g_
     def add_shift(v_, dx_, dy_):
         ox, oy = need.get(v_, (0.0, 0.0)); need[v_] = (max(ox, dx_), max(oy, dy_))
@@ -644,6 +656,13 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 ox, oy = tot.get("iso", (0.0, 0.0))
                 tot["iso"] = (ox + max(need[v_][0], 0.0), oy + max(need[v_][1], 0.0))
         return make_drawing(part_in, part_id, dxf_path, png_path, frame, _shift=tot, _depth=_depth + 1)
+
+    # view names, centred under each view and its dimensions
+    for gv in views:
+        x0_, y0_, x1_, _ = grp[gv]
+        cx_ = (bb[gv][0] + bb[gv][2]) / 2 + off[gv][0]
+        msp.add_text(VIEW_NAMES[gv], height=th, dxfattribs={"layer": "TEXT"}).set_placement(
+            (cx_, y0_ + 0.6 * th), align=TextEntityAlignment.BOTTOM_CENTER)
 
     # notes
     for n in part.get("notes", []):

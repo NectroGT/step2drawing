@@ -122,6 +122,21 @@ def extract(shape):
             g["mid_dir"] = tuple(math.cos(um) * big_arc["X"][i] + math.sin(um) * big_arc["Y"][i] for i in range(3))
         g["through"] = abs(g["lo"] - bmin[g["axis"]]) < 1e-2 and abs(g["hi"] - bmax[g["axis"]]) < 1e-2
         g["length"] = g["hi"] - g["lo"]
+    # a hole is through when the space just past both its ends is outside the part (a hole through one
+    # flange of a bracket goes through the material, though not through the whole part's size)
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_OUT
+    from OCP.gp import gp_Pnt
+    for g in cyl.values():
+        if not (g["full"] and g["internal"]):
+            continue
+        a, o = g["axis"], g["other"]
+        ends = []
+        for v in (g["lo"] - 0.05, g["hi"] + 0.05):
+            P = {a: v, o[0]: g["c"][0], o[1]: g["c"][1]}
+            cls = BRepClass3d_SolidClassifier(comp.wrapped, gp_Pnt(P["x"], P["y"], P["z"]), 1e-6)
+            ends.append(cls.State() == TopAbs_OUT)
+        g["open_through"] = all(ends)
     # hole groups: full internal cylinders with same axis direction and diameter
     hg = collections.defaultdict(list)
     for g in cyl.values():
@@ -217,14 +232,18 @@ def candidates(F):
         g0 = gs[0]
         anc_hole = dict(type="dia", axis=a, center={a: (g0["lo"] + g0["hi"]) / 2, o[0]: centers[0][0], o[1]: centers[0][1]},
                         r=d / 2, lo=g0["lo"], hi=g0["hi"])
-        def thru_at(cc):  # union of all coaxial internal cylinders at this centre spans the part
-            segs = sorted((g["lo"], g["hi"]) for g in F["cyl"] if g["axis"] == a and g["internal"] and g["c"] == cc)
+        cones = ((F.get("incl") or {}).get("cones") or {}).get((a, d), [])
+        def thru_at(cc):  # union of all coaxial internal cylinders (and countersink / chamfer cones) spans the part
+            segs = sorted([(g["lo"], g["hi"]) for g in F["cyl"] if g["axis"] == a and g["internal"] and g["c"] == cc]
+                          + [(lo, hi) for c_, lo, hi in cones if c_ == cc])
             cur = F["bmin"][a]
             for lo, hi in segs:
                 if lo > cur + 1e-2: return False
                 cur = max(cur, hi)
             return cur >= F["bmax"][a] - 1e-2
-        add(("dia", d), "hole_dia", anc_hole, count=n, internal=True, through=all(thru_at(c) for c in centers))
+        opened = lambda cc: all(g.get("open_through") for g in gs if g["c"] == cc)
+        add(("dia", d), "hole_dia", anc_hole, count=n, internal=True,
+            through=all(thru_at(c) or opened(c) for c in centers))
         hz = (g0["lo"] + g0["hi"]) / 2
         for j, ax in enumerate(o):
             coords = sorted({c[j] for c in centers})

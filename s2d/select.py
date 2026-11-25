@@ -55,7 +55,11 @@ def to_specs(sel):
                 txt = (f"{n}X " if n > 1 else "") + body + (" THRU" if c["internal"] and c["through"] else "")
                 if c.get("csk"):
                     cd, ca = c["csk"]
-                    txt += f" CSK Ø{cd:g} X {ca:g}°"
+                    w = (cd - c["value"]) / 2
+                    if cd <= 1.3 * c["value"] and abs(ca - 90) < 0.5:   # a small 45 deg cone is an edge chamfer
+                        txt += f" {w:g} X 45° CHAM"
+                    else:
+                        txt += f" CSK Ø{cd:g} X {ca:g}°"
                 dims.append(dict(view=view, kind="dia", c=p2(view, a["center"]), r=a["r"], value=c["value"],
                                  name=json.dumps(c["key"]), angle=next_angle(view), text=txt))
         elif a["type"] == "ang":

@@ -21,7 +21,7 @@ import numpy as np, joblib
 import cadquery as cq
 from s2d.stepread import read_parts
 from s2d.features import extract, candidates, feature_rows, thread_of
-from s2d.orient import orient
+from s2d.orient import orient, turned_axis
 from s2d.select import to_specs, hole_centers, drop_redundant
 from s2d.drawing import make_drawing
 from s2d.assembly import make_assembly_drawing
@@ -207,6 +207,10 @@ def draw_part(solid, name, unit, M, folder):
     n_rule = len(dims) - len(base_dims)
     part = dict(shape=cq.Compound.makeCompound([solid]), family=name, dims=dims, units=unit,
                 centers=hole_centers(F), axes=axes, notes=[])
+    # an upright turned part's side view is its front view again: leave it out (as turned parts are drawn)
+    on_right = any(x.get("view") == "right" for x in dims + part["centers"] + axes)
+    if turned_axis(solid) == "z" and not on_right:
+        part["skip_views"] = ("right",)
     os.makedirs(folder, exist_ok=True)
     try:
         make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"))

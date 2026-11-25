@@ -3,7 +3,10 @@
 analyze(solid, F) -> dict(
     angles  = [dims]   angle of each distinct inclined face, in the view where it is seen edge-on
     corners = [dims]   positions of the (virtual, sharp) corners where inclined walls end
-    csk     = {(axis, dia): (csk_dia, included_angle_deg)}  countersinks on hole groups
+    csk     = {(axis, dia): (csk_dia, included_angle_deg)}  countersinks on hole groups (small ones are
+                                                             edge chamfers: select.py words them as CHAM)
+    cones   = {(axis, dia): [((c0, c1), lo, hi)]}          where along the axis each hole's cones run (a
+                                                             chamfered hole is still THRU)
 )
 The returned dims are drawing specs (same format as select.to_specs output).
 """
@@ -92,7 +95,7 @@ def _seg_dist(p, l):
     return math.dist(p, (ax + t * dx, ay + t * dy))
 
 
-def _countersinks(solid, F):
+def _countersinks(solid, F, spans=None):
     out = {}
     for f in solid.Faces():
         if f.geomType() != "CONE":
@@ -120,6 +123,8 @@ def _countersinks(solid, F):
                         and not any(c["axis"] == ax and abs(c["c"][0] - g["c"][0]) < 1e-2 and abs(c["c"][1] - g["c"][1]) < 1e-2
                                     and abs(c["dia"] - 2 * rads[1]) < 0.05 for c in F["cyl"])):
                     out[(ax, dia)] = (_r(2 * rads[1]), _r(math.degrees(2 * co.SemiAngle()), 1))
+                    if spans is not None:
+                        spans.setdefault((ax, dia), []).append((g["c"], lo, hi))
     return out
 
 
@@ -263,4 +268,5 @@ def analyze(solid, F):
             corners += vc
     per_view = {}
     angles = [a for a in angles if per_view.setdefault(a["view"], []).append(a) or len(per_view[a["view"]]) <= 3]
-    return dict(angles=angles, corners=corners, csk=_countersinks(solid, F))
+    cones = {}
+    return dict(angles=angles, corners=corners, csk=_countersinks(solid, F, cones), cones=cones)
