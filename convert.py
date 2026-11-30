@@ -162,8 +162,42 @@ def describe(F, dims):
     return d + (", " + ", ".join(holes[:2]) if holes else "")
 
 
-def draw_part(solid, name, unit, M, folder):
-    solid, turned = orient(solid)
+AXIS_NAME = {"x": "X", "y": "Y", "z": "Z"}
+SRC_NAME = {"overall": "overall size", "level_gap": "step", "level_pos": "step position", "hole_dia": "hole",
+            "ext_dia": "outside diameter", "radius_concave": "inside radius", "radius_convex": "outside radius",
+            "hole_pos": "hole position", "hole_pitch": "hole spacing", "hole_span": "hole span",
+            "bolt_circle": "bolt circle", "angle": "angle", "angle_incl": "angled wall", "incl_corner": "angled-wall corner",
+            "arc_gap": "arc step", "arc_pos": "arc position", "arc_pitch": "arc spacing", "pocket_size": "pocket size",
+            "pocket_pos": "pocket position"}
+
+
+def cand_label(c):
+    """Short human description of a candidate dimension, for the correction list."""
+    try:
+        spec = to_specs([c])[0][0]
+    except Exception:
+        spec = {}
+    v = nice(c["value"])
+    if c["kind"] == "lin":
+        text = (spec.get("text") or "<>").replace("<>", v)
+        what = f"{text} along {AXIS_NAME[c['axis']]}"
+    elif c["kind"] == "ang":
+        what = f"{v}°"
+    elif c["kind"] == "rad":
+        what = f"R{v}"
+    else:
+        what = (spec.get("text") or "Ø<>").replace("<>", v)
+    kinds = [SRC_NAME.get(s, s) for s in sorted(c["srcs"])]
+    view = spec.get("view")
+    return f"{what}  ·  {', '.join(kinds[:2])}" + (f"  ·  {view} view" if view else "")
+
+
+def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False):
+    """Draw one part. keep_keys: list of candidate keys chosen by a person (overrides the model's choice)."""
+    if oriented:
+        turned = False
+    else:
+        solid, turned = orient(solid)
     shape = cq.Workplane().add(solid)
     F = extract(shape); C = candidates(F)
     if not C:
@@ -171,7 +205,8 @@ def draw_part(solid, name, unit, M, folder):
     rows = feature_rows(F, C)
     X = np.array([[float(r.get(f, 0)) for f in M["features"]] for r in rows])
     prob = M["model"].predict_proba(X)[:, 1]
-    keep = [p > M["threshold"] for p in prob]
+    model_keep = [bool(p > M["threshold"]) for p in prob]
+    keep = list(model_keep)
     # Drafting rule: every hole size must carry a diameter callout, whatever the model scored it.
     forced = []
     for i, c in enumerate(C):
@@ -179,7 +214,14 @@ def draw_part(solid, name, unit, M, folder):
             keep[i] = True; forced.append(c["key"])
     if "src_angle" not in M["features"]:
         keep = [k and c["kind"] != "ang" and "incl_corner" not in c["srcs"] for c, k in zip(C, keep)]
-    sel = drop_redundant([c for c, k in zip(C, keep) if k])
+    auto_keep = list(keep)
+    if keep_keys is not None:                     # a person's choice wins, rules included
+        want = {json.dumps(list(k)) for k in keep_keys}
+        keep = [json.dumps(list(c["key"])) in want for c in C]
+        forced = []
+    sel = [c for c, k in zip(C, keep) if k]
+    if keep_keys is None:
+        sel = drop_redundant(sel)
     uniq = []                                        # same callout twice from rounding noise (75 vs 75.001)
     for c in sel:
         if c["kind"] in ("dia", "rad") and any(u["kind"] == c["kind"] and abs(u["value"] - c["value"]) < 0.01 and
@@ -189,7 +231,7 @@ def draw_part(solid, name, unit, M, folder):
     sel = uniq
     dims, _, axes = to_specs(sel)
     base_dims = list(dims)
-    if "src_angle" not in M["features"]:            # older model: add angled-wall dims by rule
+    if "src_angle" not in M["features"] and keep_keys is None:     # older model: add angled-wall dims by rule
         extra = F.get("incl") or dict(angles=[], corners=[])
         dims += extra["angles"]
         used = {(d["view"], d["kind"], round(d["value"], 2)) for d in dims if d["kind"] in ("h", "v")}
@@ -218,12 +260,50 @@ def draw_part(solid, name, unit, M, folder):
         part["dims"] = base_dims; n_rule = 0
         make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"))
     make_drawing(dict(part), name, os.path.join(folder, "drawing_bare.dxf"), None, frame=False)
-    cq.exporters.export(shape, os.path.join(folder, "part.step"))
+    if not oriented:
+        cq.exporters.export(shape, os.path.join(folder, "part.step"))
     info = dict(n_candidates=len(C), n_selected=len(sel), n_rule_dims=n_rule,
                 selected=[dict(key=c["key"], prob=round(float(p), 3)) for c, p in zip(C, prob) if c in sel],
-                forced_hole_dia=forced, turned=turned, complex=len(C) > 120)
+                forced_hole_dia=forced, turned=turned, complex=len(C) > 120, edited=keep_keys is not None)
+    bb = solid.BoundingBox()
+    info["dims"] = sorted(round(d, 2) for d in (bb.xlen, bb.ylen, bb.zlen))   # size as drawn (after squaring up)
     json.dump(info, open(os.path.join(folder, "selected.json"), "w"), indent=1)
+    # every candidate, for the correction editor: what the model picked and what is drawn now
+    cl = [dict(key=list(c["key"]), label=cand_label(c), prob=round(float(p), 3), model=bool(a), drawn=bool(k))
+          for c, p, a, k in zip(C, prob, auto_keep, keep)]
+    json.dump(cl, open(os.path.join(folder, "candidates.json"), "w", encoding="utf-8"), ensure_ascii=False)
     return F, info
+
+
+def redraw_part(out, item, keep_keys, M, rebuild=True):
+    """Redraw one part of a finished conversion with a person's dimension choice, then rebuild the PDFs."""
+    report = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
+    p = next(p for p in report["parts"] if p["item"] == item)
+    folder = os.path.join(out, p["folder"])
+    shape = cq.importers.importStep(os.path.join(folder, "part.step"))
+    solid = [s for v in shape.vals() for s in v.Solids()][0]
+    _, info = draw_part(solid, p["name"], report["units"], M, folder, keep_keys=keep_keys, oriented=True)
+    p["selected"] = info["n_selected"]; p["edited"] = True
+    json.dump(report, open(os.path.join(out, "report.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    if rebuild:
+        rebuild_pdfs(out, report)
+    return report
+
+
+def rebuild_pdfs(out, report):
+    stem = os.path.basename(out); title = report.get("title") or stem.upper(); unit = report["units"]
+    sheets = []
+    if os.path.exists(os.path.join(out, "assembly.dxf")):
+        sheets.append((os.path.join(out, "assembly.dxf"), f"Assembly — {title}"))
+    for p in report["parts"]:
+        sheets.append((os.path.join(out, p["folder"], "drawing.dxf"), f"Item {p['item']} — {p['name']} (qty {p['qty']})"))
+    package_pdf(sheets, os.path.join(out, f"{stem}_drawings.pdf"), title, unit)
+    bare = os.path.join(out, "assembly_bare.dxf")
+    if os.path.exists(os.path.join(out, f"{stem}_one_sheet.pdf")) and os.path.exists(bare):
+        items = [dict(item=p["item"], name=p["name"], desc=p["description"], solids=[None] * p["qty"])
+                 for p in report["parts"]]
+        one_sheet(items, [os.path.join(out, p["folder"]) for p in report["parts"]], bare,
+                  os.path.join(out, f"{stem}_one_sheet.dxf"), os.path.join(out, f"{stem}_one_sheet.pdf"), title, unit)
 
 
 def package_pdf(sheets, pdf_path, title, unit):
@@ -288,12 +368,14 @@ def convert(path, out_root, M, units=None):
         except Exception as e:
             report["warnings"].append(f"{g['name']}: could not draw ({type(e).__name__}: {e})")
             continue
-        it = dict(item=item, name=g["name"], desc=describe(F, g["dims"]), solids=g["solids"])
+        it = dict(item=item, name=g["name"], desc=describe(F, info.get("dims") or g["dims"]), solids=g["solids"])
+        if info.get("turned") and str(info["turned"]).startswith("squared up"):
+            report["warnings"].append(f"{g['name']}: {str(info['turned']).split(';')[0]}, so it is drawn straight")
         items.append(it); part_dirs.append(folder)
         sheets.append((os.path.join(folder, "drawing.dxf"), f"Item {item} — {g['name']} (qty {len(g['solids'])})"))
         report["parts"].append(dict(item=item, name=g["name"], qty=len(g["solids"]), description=it["desc"],
                                     candidates=info["n_candidates"], selected=info["n_selected"],
-                                    review_needed=info["complex"]))
+                                    review_needed=info["complex"], folder=os.path.relpath(folder, out)))
         if info["complex"]:
             report["warnings"].append(f"{g['name']}: complex part ({info['n_candidates']} candidate dimensions) - drawing needs manual cleanup")
     report["unique_parts"] = len(items)
@@ -301,6 +383,7 @@ def convert(path, out_root, M, units=None):
         raise RuntimeError("no drawable parts found")
     is_assembly = len(items) > 1 or len(items[0]["solids"]) > 1
     title = safe(os.path.splitext(os.path.basename(path))[0]).upper()
+    report["title"] = title
     if is_assembly:
         make_assembly_drawing(items, os.path.join(out, "assembly.dxf"), None, title=title, units=unit,
                               sheet=f"1 OF {len(items) + 1}")
@@ -316,7 +399,7 @@ def convert(path, out_root, M, units=None):
         w = csv.writer(f); w.writerow(["item", "qty", "name", "description", f"units"])
         for it in items: w.writerow([it["item"], len(it["solids"]), it["name"], it["desc"], unit])
     report["seconds"] = round(time.time() - t0, 1)
-    json.dump(report, open(os.path.join(out, "report.json"), "w"), indent=1, ensure_ascii=False)
+    json.dump(report, open(os.path.join(out, "report.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     return out, report
 
 

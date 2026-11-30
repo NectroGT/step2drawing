@@ -2,13 +2,14 @@
 
 Runs on Hugging Face Spaces (Gradio SDK) or locally:  python app.py
 """
-import collections, glob, hashlib, html, os, shutil, tempfile, uuid, zipfile
+import base64, collections, glob, hashlib, html, json, os, shutil, tempfile, uuid, zipfile
 
 import gradio as gr
 import joblib
 
-from convert import convert, HERE
+from convert import convert, redraw_part, rebuild_pdfs, HERE
 from s2d.compose import render
+from s2d.feedback import save_correction, list_corrections
 
 MODEL = joblib.load(os.path.join(HERE, "models", "selector_combined.joblib"))
 MAX_MB = 50
@@ -17,6 +18,8 @@ UNIT_MM = {"inch": 25.4, "mm": 1.0, "cm": 10.0, "m": 1000.0}
 _CACHE = collections.OrderedDict()     # (file hash, units, model) -> finished result; same upload again is instant
 _CACHE_MAX = 20
 _MODEL_ID = os.path.getmtime(os.path.join(HERE, "models", "selector_combined.joblib"))
+with open(os.path.join(HERE, "assets", "logo.png"), "rb") as _f:
+    LOGO = "data:image/png;base64," + base64.b64encode(_f.read()).decode()
 
 
 def _zip_dir(folder, zip_path):
@@ -37,9 +40,7 @@ def _summary_html(r):
     rows = "".join(
         f"<tr><td class='num'>{e(p['item'])}</td><td class='name'>{e(p['name'])}</td><td class='num'>×{e(p['qty'])}</td>"
         f"<td>{e(p['description'])}</td><td class='num'>{e(p['selected'])}</td></tr>" for p in r["parts"])
-    notes = "".join(f'<div class="s2d-note warn">Skipped {e(s["name"])} ×{e(s["qty"])}: {e(s["reason"])}</div>'
-                    for s in r["skipped"])
-    notes += "".join(f'<div class="s2d-note warn">{e(w)}</div>' for w in r["warnings"])
+    notes = ""      # skipped parts and warnings stay in report.json; the page doesn't show them
     return (f'<div class="s2d-summary"><div class="s2d-stats">{tiles}</div>'
             f'<div class="s2d-table-wrap"><table class="s2d-table"><thead><tr><th>Item</th><th>Part</th><th>Qty</th>'
             f'<th>Description</th><th>Dims</th></tr></thead><tbody>{rows}</tbody></table></div>{notes}'
@@ -66,8 +67,8 @@ def run(step_file, units):
     hit = _CACHE.get(key)
     if hit and all(os.path.exists(f) for f in hit[0]):
         _CACHE.move_to_end(key)
-        files, previews, summary = hit
-        return gr.File(value=files, visible=True), gr.Gallery(value=previews, visible=True), summary
+        files, previews, summary, out = hit
+        return _results(files, previews, summary, out, json.load(open(os.path.join(out, "report.json"), encoding="utf-8")))
 
     work = os.path.join(tempfile.gettempdir(), "s2d_" + uuid.uuid4().hex[:10])
     os.makedirs(work)
@@ -78,34 +79,112 @@ def run(step_file, units):
         shutil.rmtree(work, ignore_errors=True)
         raise gr.Error(f"Conversion failed: {type(e).__name__}: {e}")
 
+    files, previews = _outputs(out, r, render_assembly=True)
+    summary = _summary_html(r)
+    _CACHE[key] = (files, previews, summary, out)
+    while len(_CACHE) > _CACHE_MAX:
+        _, (old_files, _, _, _) = _CACHE.popitem(last=False)
+        shutil.rmtree(os.path.dirname(old_files[-1]), ignore_errors=True)     # the zip sits in the work folder
+    return _results(files, previews, summary, out, r)
+
+
+def _outputs(out, r, render_assembly=False):
+    """Download list (PDFs + rebuilt ZIP) and sheet previews of a finished conversion folder."""
     stem = os.path.basename(out)
     files = [os.path.join(out, f"{stem}_drawings.pdf")]
     one = os.path.join(out, f"{stem}_one_sheet.pdf")
     if os.path.exists(one):
         files.insert(0, one)
-    zip_path = os.path.join(work, f"{stem}_all.zip")
+    zip_path = os.path.join(os.path.dirname(out), f"{stem}_all.zip")
     _zip_dir(out, zip_path)
     files.append(zip_path)
-
     previews = []
     asm_png = os.path.join(out, "assembly.png")
     if os.path.exists(os.path.join(out, "assembly.dxf")):
         try:
-            render(os.path.join(out, "assembly.dxf"), png_path=asm_png, sheet=None, dpi=110)
+            if render_assembly or not os.path.exists(asm_png):
+                render(os.path.join(out, "assembly.dxf"), png_path=asm_png, sheet=None, dpi=110)
             previews.append((asm_png, "Assembly"))
         except Exception:
             pass
     for p in r["parts"]:
-        hits = glob.glob(os.path.join(out, "parts", f"{p['item']:02d}_*", "drawing.png"))
-        if hits:
-            previews.append((hits[0], f"{p['item']}. {p['name']} ×{p['qty']}"))
+        png = os.path.join(out, p["folder"], "drawing.png")
+        if os.path.exists(png):
+            previews.append((png, f"{p['item']}. {p['name']} ×{p['qty']}" + ("  (edited)" if p.get("edited") else "")))
+    return files, previews
 
-    summary = _summary_html(r)
-    _CACHE[key] = (files, previews, summary)
-    while len(_CACHE) > _CACHE_MAX:
-        _, (old_files, _, _) = _CACHE.popitem(last=False)
-        shutil.rmtree(os.path.dirname(old_files[-1]), ignore_errors=True)     # the zip sits in the work folder
-    return gr.File(value=files, visible=True), gr.Gallery(value=previews, visible=True), summary
+
+def _results(files, previews, summary, out, r):
+    choices = [(f"{p['item']}. {p['name']}", p["item"]) for p in r["parts"]]
+    first = choices[0][1] if choices else None
+    return (gr.File(value=files, visible=True), gr.Gallery(value=previews, visible=True), summary, out,
+            gr.Accordion(visible=True), gr.Dropdown(choices=choices, value=first), *_load_part(out, first))
+
+
+# ---------- correction editor ----------
+def _load_part(out, item):
+    """Checklist of every candidate dimension (ticked = drawn now) and the part's sheet preview."""
+    if not out or item is None:
+        return gr.CheckboxGroup(choices=[], value=[]), None, ""
+    r = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
+    p = next(p for p in r["parts"] if p["item"] == item)
+    folder = os.path.join(out, p["folder"])
+    try:
+        cands = json.load(open(os.path.join(folder, "candidates.json"), encoding="utf-8"))
+    except FileNotFoundError:
+        return gr.CheckboxGroup(choices=[], value=[]), None, "This part has no dimension list."
+    cands.sort(key=lambda c: (not c["drawn"], -c["prob"]))
+    choices = [(c["label"], json.dumps(c["key"])) for c in cands]
+    value = [json.dumps(c["key"]) for c in cands if c["drawn"]]
+    n_model = sum(c["model"] for c in cands)
+    note = (f'<div class="s2d-tip"><b>{len(value)}</b> of {len(cands)} possible dimensions are drawn '
+            f'(the model picked {n_model}). Tick the ones the drawing should show and untick the ones it should not: '
+            'the sheet updates as you click.</div>')
+    return gr.CheckboxGroup(choices=choices, value=value), os.path.join(folder, "drawing.png"), note
+
+
+def pick_part(out, item):
+    return _load_part(out, item)
+
+
+def redraw(out, item, chosen):
+    """On every tick: redraw this part's sheet only (fast); the PDFs follow in rebuild()."""
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    if not chosen:
+        raise gr.Error("Keep at least one dimension ticked.")
+    try:
+        redraw_part(out, item, [json.loads(k) for k in chosen], MODEL, rebuild=False)
+    except Exception as e:
+        raise gr.Error(f"Redraw failed: {type(e).__name__}: {e}")
+    for k in [k for k, v in _CACHE.items() if v[3] == out]:      # this result is no longer the model's own
+        _CACHE.pop(k)
+    _, png, _ = _load_part(out, item)
+    return png, (f'<div class="s2d-note">Drawn with {len(chosen)} dimensions. Updating the PDFs and ZIP…</div>')
+
+
+def rebuild(out, chosen):
+    if not out:
+        return gr.File(), gr.Gallery(), ""
+    r = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
+    rebuild_pdfs(out, r)
+    files, previews = _outputs(out, r)
+    return (gr.File(value=files, visible=True), gr.Gallery(value=previews, visible=True),
+            f'<div class="s2d-note">Drawn with {len(chosen)} dimensions. The PDFs and ZIP are up to date. '
+            'When it looks right, send the correction below so the model can learn from it.</div>')
+
+
+def send(out, item, chosen, consent):
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    if not consent:
+        raise gr.Error("Tick the box agreeing to the part being stored for training first.")
+    if not chosen:
+        raise gr.Error("Tick at least one dimension.")
+    fid, added, removed = save_correction(out, item, [json.loads(k) for k in chosen])
+    n = len(list_corrections())
+    return (f'<div class="s2d-note">Thanks. Correction saved ({added} added, {removed} removed compared with the '
+            f'model). {n} corrected part{"s" if n != 1 else ""} waiting for the next training run.</div>')
 
 
 THEME = gr.themes.Soft(
@@ -139,7 +218,9 @@ footer { display: none !important; }
     linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
   background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
 }
-.s2d-hero h1 { margin: 0 0 6px; font-size: 28px; font-weight: 700; letter-spacing: -0.01em; color: #fff; }
+.s2d-brand { display: flex; align-items: center; gap: 14px; margin: 0 0 6px; }
+.s2d-brand img { width: 52px; height: 52px; flex: none; }
+.s2d-hero h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.01em; color: #fff; }
 .s2d-hero h1 span { color: #93c5fd; font-weight: 500; }
 .s2d-hero code { background: rgba(255,255,255,.12) !important; color: #fff !important; padding: 1px 6px; border-radius: 4px; font-size: 13px; }
 .s2d-hero p { margin: 0; max-width: 760px; line-height: 1.55; color: #c7d6f2; font-size: 15px; }
@@ -180,18 +261,23 @@ footer { display: none !important; }
 .s2d-empty b { color: var(--body-text-color); }
 .s2d-empty-icon { font-size: 34px; opacity: .45; margin-bottom: 6px; }
 
+.s2d-cands { max-height: 560px; overflow-y: auto; }
+.s2d-cands .wrap { flex-direction: column !important; gap: 2px !important; }
+.s2d-cands label { width: 100%; font-size: 13.5px !important; font-variant-numeric: tabular-nums; }
+
 .s2d-footer { text-align: center; font-size: 12.5px; color: var(--body-text-color-subdued); padding: 8px 0 4px; }
 
 @media (max-width: 720px) {
   .s2d-hero { padding: 22px 18px; }
   .s2d-hero h1 { font-size: 22px; }
+  .s2d-brand img { width: 40px; height: 40px; }
   .s2d-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 """
 
 HERO = """
 <div class="s2d-hero">
-  <h1>STEP <span>→</span> Engineering Drawing</h1>
+  <div class="s2d-brand"><img src="__LOGO__" alt="ConnectIQ logo"><h1>ConnectIQ 3D <span>→</span> Engineering Drawing</h1></div>
   <p>Upload a <code>.stp</code> / <code>.step</code> part or assembly and get a dimensioned drawing set back,
   as PDF and editable DXF.</p>
   <div class="s2d-chips">
@@ -201,8 +287,8 @@ HERO = """
 </div>
 """
 
-with gr.Blocks(title="STEP → Engineering Drawing") as demo:
-    gr.HTML(HERO, padding=False, elem_classes="s2d-hero-wrap")
+with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
+    gr.HTML(HERO.replace("__LOGO__", LOGO), padding=False, elem_classes="s2d-hero-wrap")
     with gr.Row(equal_height=False):
         with gr.Column(scale=4, min_width=300):
             with gr.Group():
@@ -211,7 +297,8 @@ with gr.Blocks(title="STEP → Engineering Drawing") as demo:
                                     info="Override only if the file declares the wrong units.")
             btn = gr.Button("Make drawings", variant="primary", size="lg")
             gr.HTML(f'<div class="s2d-tip">Up to <b>{MAX_MB} MB</b>. Large assemblies can take a few minutes. '
-                    'Uploaded files are processed temporarily and not kept.</div>')
+                    'Uploaded files are processed temporarily and not kept, unless you choose to send a '
+                    'dimension correction.</div>')
             out_files = gr.File(label="Downloads: PDF, plus a ZIP with DXF and BOM", file_count="multiple",
                                 interactive=False, visible=False)
         with gr.Column(scale=8, min_width=360):
@@ -219,9 +306,34 @@ with gr.Blocks(title="STEP → Engineering Drawing") as demo:
             summary = gr.HTML(EMPTY)
             gallery = gr.Gallery(label="Sheet previews", columns=2, height="auto", object_fit="contain",
                                  visible=False, preview=False)
+    out_state = gr.State(None)
+    with gr.Accordion("Correct dimensions and teach the model", open=False, visible=False) as editor:
+        gr.HTML('<div class="s2d-tip">Missing a dimension, or one too many? Pick a part, tick exactly the '
+                'dimensions its drawing should show; the sheet redraws as you click. When it looks right, send the '
+                'correction: the part and your choice are saved as a training example, and the next training run '
+                '(<code>training/learn_from_feedback.py</code>) learns from it.</div>')
+        part_dd = gr.Dropdown(label="Part", choices=[], interactive=True)
+        with gr.Row(equal_height=False):
+            with gr.Column(scale=5, min_width=300):
+                cand_note = gr.HTML()
+                cand_box = gr.CheckboxGroup(label="Dimensions (ticked = drawn)", choices=[],
+                                            elem_classes="s2d-cands")
+            with gr.Column(scale=7, min_width=320):
+                part_png = gr.Image(label="This part's sheet", type="filepath", interactive=False, height=520)
+        consent = gr.Checkbox(label="I agree to this part's 3D geometry and my dimension choice being stored and "
+                                    "used to train the model. Don't tick this for confidential parts.", value=False)
+        send_btn = gr.Button("Send correction to improve the model", variant="primary")
+        status = gr.HTML()
     gr.HTML(padding=False, value='<div class="s2d-footer">Dimensions are picked by a gradient-boosted model trained on reviewed '
             'real parts and synthetic parts. Always check a drawing before manufacturing.</div>')
-    btn.click(run, [inp, units], [out_files, gallery, summary], concurrency_limit=2)
+    btn.click(run, [inp, units], [out_files, gallery, summary, out_state, editor, part_dd, cand_box, part_png, cand_note],
+              concurrency_limit=2)
+    part_dd.change(pick_part, [out_state, part_dd], [cand_box, part_png, cand_note])
+    # user clicks only (.input, not .change): a rapid run of clicks draws just the latest choice
+    cand_box.input(redraw, [out_state, part_dd, cand_box], [part_png, status], trigger_mode="always_last",
+                   show_progress="minimal", concurrency_limit=2).success(
+        rebuild, [out_state, cand_box], [out_files, gallery, status], trigger_mode="always_last", show_progress="hidden")
+    send_btn.click(send, [out_state, part_dd, cand_box, consent], [status])
 
 if __name__ == "__main__":
-    demo.queue(max_size=20).launch(theme=THEME, css=CSS)
+    demo.queue(max_size=20).launch(theme=THEME, css=CSS, favicon_path=os.path.join(HERE, "assets", "favicon.png"))

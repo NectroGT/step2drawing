@@ -1,5 +1,5 @@
 ---
-title: STEP to Engineering Drawing
+title: ConnectIQ 3D to Engineering Drawing
 emoji: 📐
 colorFrom: blue
 colorTo: gray
@@ -11,7 +11,7 @@ pinned: false
 short_description: Upload a STEP file, get dimensioned drawings (PDF/DXF)
 ---
 
-# step2drawing: STEP file to engineering drawings
+# ConnectIQ 3D to Engineering Drawing
 
 Give it a `.stp` / `.step` file and you get a dimensioned drawing set back (PDF + DXF). Dimensions are picked by a trained model (gradient-boosted classifier over candidate dimensions), trained on 3,500 variants of 35 hand-reviewed real parts (weighted ×3) plus 2,999 synthetic parts. It also handles angled walls, countersinks and arc-edge dimensions, and turns extruded parts so their profile is the front view.
 
@@ -77,7 +77,18 @@ Speed: a small assembly takes about 10 s; a 130-solid machine base about 3 minut
 
 ## 5. Improving the model
 
-The `training/` folder has the scripts used to build the current model:
+**From corrections in the web app (easiest):**
+1. After making drawings, open **Correct dimensions and teach the model**.
+2. Pick a part, tick the dimensions its drawing should show and untick the rest. The sheet redraws as you click, and the PDFs and ZIP update straight after.
+3. Tick the consent box and press **Send correction**. The part's geometry and your choice are saved in `feedback/` (or `$S2D_FEEDBACK_DIR`). This folder is git-ignored, so don't send confidential parts.
+4. Once some corrections are saved, run `python training/learn_from_feedback.py`.
+   - It makes variants of each corrected part, scores the current and updated models fairly (each corrected part is scored by a model that didn't train on it), and saves `models/selector_feedback.joblib`.
+   - Add `--install` to make it the default model (the old one is kept as a backup), then restart the app.
+   - Add `--extra-table` with earlier training tables to train on those too.
+
+On a hosted Hugging Face Space the `feedback/` folder is lost on restart unless the Space has persistent storage. Run the app locally to collect corrections.
+
+**From the Dimension Review page:** the `training/` folder has the scripts used to build the current model:
 1. Review parts on the Dimension Review page.
 2. Save the labels.
 3. Run `augment_real.py` → `relabel_real.py` → `eval_real.py` → `train_combined.py`.

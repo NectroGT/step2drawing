@@ -121,10 +121,102 @@ def _lay_shaft(solid, a):
     return best[1]
 
 
+def _directions(solid):
+    """area-weighted directions of the part's flat-face normals and cylinder axes (sign ignored)"""
+    acc = []
+    for f in solid.Faces():
+        gt = f.geomType()
+        if gt == "PLANE":
+            n = f.normalAt(f.Center()); v = (n.x, n.y, n.z)
+        elif gt == "CYLINDER":
+            d = BRepAdaptor_Surface(f.wrapped).Cylinder().Axis().Direction(); v = (d.X(), d.Y(), d.Z())
+        else:
+            continue
+        k = max(range(3), key=lambda i: abs(v[i]))
+        if v[k] < 0:
+            v = tuple(-c for c in v)
+        for e in acc:
+            if sum(a * b for a, b in zip(e[0], v)) > 1 - 1e-6:
+                e[1] += f.Area(); break
+        else:
+            acc.append([v, f.Area()])
+    return sorted(acc, key=lambda e: -e[1])
+
+
+MIN_TILT = 5.0      # degrees
+
+
+def _square_share(solid):
+    """share of the flat-face area that already faces x, y or z"""
+    tot = sq = 0.0
+    for f in solid.Faces():
+        if f.geomType() == "PLANE":
+            n = f.normalAt(f.Center()); A = f.Area(); tot += A
+            if _axis((n.x, n.y, n.z)):
+                sq += A
+    return sq / tot if tot else 0.0
+
+
+def square_up(solid):
+    """A part placed at an odd angle (say tilted 33 deg in its assembly) is turned so its largest flat faces
+    are square to x, y and z, keeping it as close to how it was placed as possible. (solid, angle turned)."""
+    dirs = _directions(solid)
+    if not dirs:
+        return solid, 0.0
+    d1 = dirs[0][0]
+    perp = [v for v, _ in dirs[1:] if abs(sum(a * b for a, b in zip(d1, v))) < 1e-4]
+    if _axis(d1) and (not perp or any(_axis(v) for v in perp)):
+        return solid, 0.0          # already square (slanted walls on a square part are features, not tilt)
+    d2 = perp[0] if perp else None
+    if d2 is None and dirs[0][1] < 0.5 * sum(a for _, a in dirs):
+        return solid, 0.0          # no two faces at right angles (a wedge, a tetrahedron): no "straight" to go to
+    cross = lambda a, b: (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    unit = lambda v: tuple(c / math.sqrt(sum(x * x for x in v)) for c in v)
+    if d2 is None:                    # one main direction only: any perpendicular will do as the second
+        k = min(range(3), key=lambda i: abs(d1[i]))
+        d2 = unit(cross(d1, tuple(float(i == k) for i in range(3))))
+    dot = sum(a * b for a, b in zip(d1, d2))
+    d2 = unit(tuple(b - dot * a for a, b in zip(d1, d2)))
+    d3 = cross(d1, d2)
+
+    def nearest(v, taken):
+        k = max((i for i in range(3) if i not in taken), key=lambda i: abs(v[i]))
+        return k, tuple(float(i == k) * (1 if v[k] >= 0 else -1) for i in range(3))
+    k1, e1 = nearest(d1, ())
+    k2, e2 = nearest(d2, (k1,))
+    e3 = cross(e1, e2)
+    # rotation R = E D^T sends d1 -> e1, d2 -> e2, d3 -> e3
+    D, E = (d1, d2, d3), (e1, e2, e3)
+    R = [[sum(E[k][i] * D[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    import numpy as np
+    R = np.array(R)
+    th = math.acos(max(-1.0, min(1.0, (np.trace(R) - 1) / 2)))
+    # Small angles are draft or taper on a square part, not tilt (e.g. a 1.1 deg drafted wall that happens to
+    # be the largest face); a part that is mostly square already is left as it is.
+    if math.degrees(th) < MIN_TILT or _square_share(solid) >= 0.5:
+        return solid, 0.0
+    w, V = np.linalg.eig(R)                       # rotation axis: the eigenvector with eigenvalue 1
+    ax = np.real(V[:, int(np.argmin(abs(w - 1)))]); ax /= np.linalg.norm(ax)
+    K = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
+    rod = lambda t: np.eye(3) + math.sin(t) * K + (1 - math.cos(t)) * K @ K
+    if np.abs(rod(th) - R).max() > np.abs(rod(-th) - R).max():
+        th = -th
+    c = solid.Center()
+    return solid.rotate(c, c + cq.Vector(*ax), math.degrees(th)), abs(math.degrees(th))
+
+
 def orient(solid):
-    """Return (solid, note). Turned parts stand on their axis (z up: the round view is the top view and the
-    profile the front view, as turned parts are usually drawn); prismatic parts along x or z are turned so
-    their profile is the front view."""
+    """Return (solid, note). Parts placed at an odd angle are first squared up to their own faces. Turned
+    parts stand on their axis (z up: the round view is the top view and the profile the front view, as
+    turned parts are usually drawn); prismatic parts along x or z are turned so their profile is the front
+    view."""
+    solid, tilt = square_up(solid)
+    note_tilt = f"squared up: the part sat {tilt:.0f}° off square in the file" if tilt else None
+    s, note = _orient_square(solid)
+    return s, "; ".join(n for n in (note_tilt, note) if n) or None
+
+
+def _orient_square(solid):
     t = turned_axis(solid)
     if t:                  # long shafts stay lying down (drawn side-on); short parts (bushings, flanges) stand up
         bb = solid.BoundingBox()

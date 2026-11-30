@@ -8,4 +8,9 @@ drawings/
 *.STP
 *.zip
 .venv/
+# user corrections contain customers' part geometry: never commit them
+feedback/
+training_runs/
+models/*.backup-*.joblib
+models/selector_feedback.joblib
 .DS_Store

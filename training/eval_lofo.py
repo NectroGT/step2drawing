@@ -16,7 +16,8 @@ only and scored on the held-out family's variants:
 Scores: candidate-level precision / recall / F1 (micro over all variants) and the share of variants whose kept set is
 exactly right.
 """
-import argparse, json, copy
+import argparse, json, copy, os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # repo root: models may use s2d classes
 import numpy as np, pandas as pd, joblib
 from sklearn.ensemble import HistGradientBoostingClassifier
 
@@ -57,7 +58,7 @@ def main():
     X = df[FEATS].astype(float).values; y = df.label.values.astype(int)
     fams = sorted(df.family.unique())
     test = [f for f in a.test_families.split(",") if f] or fams
-    recipes = ["retrain"] + (["base", "base+finetune", "blend"] if B else [])
+    recipes = ["retrain"] + ((["base", "base+finetune", "blend"] if hasattr(B["model"], "set_params") else ["base", "blend"]) if B else [])
     prob = {r: np.zeros(len(df)) for r in recipes}
     tested = np.zeros(len(df), bool)
     pb = B["model"].predict_proba(X)[:, 1] if B else None
@@ -68,7 +69,8 @@ def main():
         prob["retrain"][te] = pr
         if B:
             prob["base"][te] = pb[te]
-            prob["base+finetune"][te] = finetune(B["model"], X[tr], y[tr]).predict_proba(X[te])[:, 1]
+            if "base+finetune" in prob:
+                prob["base+finetune"][te] = finetune(B["model"], X[tr], y[tr]).predict_proba(X[te])[:, 1]
             prob["blend"][te] = (pr + pb[te]) / 2
         print(f, " ".join(f"{r}={scores(y[te], prob[r][te] > 0.5, df.part.values[te])['f1']}" for r in recipes), flush=True)
     pred = {r: prob[r] > 0.5 for r in recipes}
