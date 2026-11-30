@@ -50,7 +50,7 @@ def _summary_html(r):
 
 EMPTY = ('<div class="s2d-empty"><div class="s2d-empty-icon">⌗</div>'
          '<p><b>No drawings yet</b></p><p>Upload a STEP file and press <i>Make drawings</i>. '
-         'The parts list and sheet previews appear here.</p></div>')
+         'The parts list appears here and the sheet previews on the right.</p></div>')
 
 
 def run(step_file, units):
@@ -204,7 +204,7 @@ THEME = gr.themes.Soft(
 )
 
 CSS = """
-.gradio-container { max-width: 1280px !important; margin: 0 auto !important; }
+.gradio-container { max-width: 1840px !important; margin: 0 auto !important; }
 footer { display: none !important; }
 
 .s2d-hero-wrap .html-container { padding: 0 !important; }
@@ -241,9 +241,9 @@ footer { display: none !important; }
 .s2d-stat span { display: block; font-size: 12px; color: var(--body-text-color-subdued); }
 .s2d-stat b { display: block; font-size: 20px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
 
-.s2d-table-wrap { overflow-x: auto; border: 1px solid var(--border-color-primary); border-radius: 10px; }
+.s2d-table-wrap { overflow: auto; max-height: 52vh; border: 1px solid var(--border-color-primary); border-radius: 10px; }
 .s2d-table { border: none !important; width: 100%; border-collapse: collapse; font-size: 14px; margin: 0 !important; }
-.s2d-table th { text-align: left; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+.s2d-table th { position: sticky; top: 0; z-index: 1; text-align: left; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
   color: var(--body-text-color-subdued); background: var(--background-fill-secondary); padding: 9px 12px;
   border: none !important; border-bottom: 1px solid var(--border-color-primary) !important; }
 .s2d-table td { padding: 9px 12px; border: none !important; border-bottom: 1px solid var(--border-color-primary) !important; }
@@ -290,7 +290,7 @@ HERO = """
 with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
     gr.HTML(HERO.replace("__LOGO__", LOGO), padding=False, elem_classes="s2d-hero-wrap")
     with gr.Row(equal_height=False):
-        with gr.Column(scale=4, min_width=300):
+        with gr.Column(scale=5, min_width=320):
             with gr.Group():
                 inp = gr.File(label="STEP file", file_types=[".stp", ".step"], height=170)
                 units = gr.Dropdown(UNIT_CHOICES, value="From file", label="Units",
@@ -301,11 +301,12 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
                     'dimension correction.</div>')
             out_files = gr.File(label="Downloads: PDF, plus a ZIP with DXF and BOM", file_count="multiple",
                                 interactive=False, visible=False)
-        with gr.Column(scale=8, min_width=360):
             gr.HTML('<div class="s2d-panel-title">Results</div>')
             summary = gr.HTML(EMPTY)
-            gallery = gr.Gallery(label="Sheet previews", columns=2, height="auto", object_fit="contain",
-                                 visible=False, preview=False)
+        with gr.Column(scale=7, min_width=360):
+            # tall enough to fill the window: the sheets scroll inside it, not the page
+            gallery = gr.Gallery(label="Sheet previews", columns=2, height="calc(100vh - 24px)",
+                                 object_fit="contain", visible=True, preview=False)
     out_state = gr.State(None)
     with gr.Accordion("Correct dimensions and teach the model", open=False, visible=False) as editor:
         gr.HTML('<div class="s2d-tip">Missing a dimension, or one too many? Pick a part, tick exactly the '
