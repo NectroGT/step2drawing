@@ -48,6 +48,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out"); ap.add_argument("tables", nargs="+")
     ap.add_argument("--base"); ap.add_argument("--test-families", default="")
+    ap.add_argument("--new-features", default="", help="extra columns only the retrained model may use")
+    ap.add_argument("--w-new", default="0.5", help="weight(s) of the retrained model in the blend, e.g. 0.5,0.7")
     a = ap.parse_args()
     df = pd.concat([pd.read_csv(t) for t in a.tables], ignore_index=True)
     B = joblib.load(a.base) if a.base else None
@@ -55,23 +57,31 @@ def main():
     for c in FEATS:
         if c not in df.columns:
             df[c] = 0
+    NEWF = [c for c in a.new_features.split(",") if c]
+    for c in NEWF:
+        if c not in df.columns:
+            df[c] = 0
     X = df[FEATS].astype(float).values; y = df.label.values.astype(int)
+    XN = df[FEATS + NEWF].astype(float).values           # what the retrained model sees
+    W = [float(w) for w in a.w_new.split(",")]
+    bl = ["blend"] + [f"blend@{w}" for w in W[1:]]
     fams = sorted(df.family.unique())
     test = [f for f in a.test_families.split(",") if f] or fams
-    recipes = ["retrain"] + ((["base", "base+finetune", "blend"] if hasattr(B["model"], "set_params") else ["base", "blend"]) if B else [])
+    recipes = ["retrain"] + ((["base", "base+finetune"] if hasattr(B["model"], "set_params") else ["base"]) + bl if B else [])
     prob = {r: np.zeros(len(df)) for r in recipes}
     tested = np.zeros(len(df), bool)
     pb = B["model"].predict_proba(X)[:, 1] if B else None
     for f in test:
         te = (df.family == f).values; tr = ~te
         tested |= te
-        m = fresh().fit(X[tr], y[tr]); pr = m.predict_proba(X[te])[:, 1]
+        m = fresh().fit(XN[tr], y[tr]); pr = m.predict_proba(XN[te])[:, 1]
         prob["retrain"][te] = pr
         if B:
             prob["base"][te] = pb[te]
             if "base+finetune" in prob:
                 prob["base+finetune"][te] = finetune(B["model"], X[tr], y[tr]).predict_proba(X[te])[:, 1]
-            prob["blend"][te] = (pr + pb[te]) / 2
+            for name, w in zip(bl, W):
+                prob[name][te] = w * pr + (1 - w) * pb[te]
         print(f, " ".join(f"{r}={scores(y[te], prob[r][te] > 0.5, df.part.values[te])['f1']}" for r in recipes), flush=True)
     pred = {r: prob[r] > 0.5 for r in recipes}
     res = {"overall": {r: scores(y[tested], pred[r][tested], df.part.values[tested]) for r in recipes},

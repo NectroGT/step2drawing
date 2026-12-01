@@ -183,16 +183,21 @@ def candidates(F):
         if key[-1] < 0.05:      # ignore degenerate / tiny values
             return
         c = C.get(key)
+        new_kind = int(attr.pop("new_kind", 0))     # list version that added this kind (0: always offered)
         if c is None:
             c = C[key] = dict(key=key, kind=key[0], axis=key[1] if key[0] == "lin" else None, value=key[-1],
                               srcs=set(), anchor=anchor, count=1, through=False, internal=False,
-                              thread=thread_of(key[-1]) if key[0] == "dia" else None)
+                              thread=thread_of(key[-1]) if key[0] == "dia" else None, new_kind=new_kind)
+        else:
+            c["new_kind"] = min(c.get("new_kind", 0), new_kind)     # an older generator may offer it too
         c["srcs"].add(src)
         for k, v in attr.items():
             if k == "count":
                 c["count"] = max(c["count"], v)
-            elif k in ("through", "internal"):
-                c[k] = c[k] or v
+            elif k in ("through", "internal", "pos_near", "pos_sym", "feat_concave", "from_far"):
+                c[k] = c.get(k, False) or v
+            elif k in ("feat_area", "feat_depth", "feat_size"):
+                c[k] = max(c.get(k, 0.0), v)
             else:
                 c[k] = v
 
@@ -224,6 +229,36 @@ def candidates(F):
                 md = dict(zip(AX, g["mid_dir"]))
                 anc_r["ang"] = math.degrees(math.atan2(md[view[1]], md[view[0]]))
             add(("rad", rv(g["dia"] / 2)), "radius_concave" if g["internal"] else "radius_convex", anc_r)
+    # depth of blind holes and counterbores: round holes that stop inside the part
+    for g in F["cyl"]:
+        a, o = g["axis"], g["other"]
+        if g["full"] and g["internal"] and g["length"] < F["ext"][a] - 0.05:
+            ctr = {o[0]: g["c"][0], o[1]: g["c"][1]}
+            p1 = dict(ctr); p1[a] = g["lo"]; p2 = dict(ctr); p2[a] = g["hi"]
+            add(("lin", a, rv(g["length"])), "hole_depth", dict(type="lin", axis=a, p1=p1, p2=p2),   # side view: along the hole
+                feat_size=g["dia"] / F["ext"][a] if F["ext"][a] else 0, new_kind=2)
+    # centres of arcs and slot ends, located from the nearer outside edge (small edge fillets left out)
+    seen_c = set()
+    for g in F["cyl"]:
+        if g["full"] or g["dia"] / 2 < 0.02 * big:
+            continue
+        a, o = g["axis"], g["other"]
+        sig = (a, rv(g["c"][0]), rv(g["c"][1]), rv(g["dia"]))
+        if sig in seen_c:
+            continue
+        seen_c.add(sig)
+        zc = (g["lo"] + g["hi"]) / 2
+        ctr = {a: zc, o[0]: g["c"][0], o[1]: g["c"][1]}
+        for j, ax in enumerate(o):
+            v = g["c"][j]
+            d_lo, d_hi = v - F["bmin"][ax], F["bmax"][ax] - v
+            if min(d_lo, d_hi) < 0.05:
+                continue
+            edge = F["bmin"][ax] if d_lo <= d_hi else F["bmax"][ax]
+            p1 = dict(ctr); p1[ax] = edge
+            add(("lin", ax, rv(min(d_lo, d_hi))), "arc_ctr", dict(type="lin", axis=ax, p1=p1, p2=dict(ctr), hole_axis=a),
+                pos_near=True, pos_sym=abs(d_lo - d_hi) < 1e-2, feat_size=g["dia"] / 2 / F["ext"][ax] if F["ext"][ax] else 0,
+                feat_concave=bool(g["internal"]), new_kind=3)
     # hole groups: count, positions, pitches, spans, bolt circles
     for (a, d), gs in F["holes"].items():
         centers = sorted({g["c"] for g in gs})
@@ -255,6 +290,10 @@ def candidates(F):
                 p1 = pt(bmin[ax]); p2 = pt(v)
                 add(("lin", ax, rv(v - bmin[ax])), "hole_pos", dict(type="lin", axis=ax, p1=p1, p2=p2, hole_axis=a),
                     count=n)
+            bmax = F["bmax"]
+            for v in coords[-4:]:            # the same holes located from the opposite edge
+                add(("lin", ax, rv(bmax[ax] - v)), "hole_pos", dict(type="lin", axis=ax, p1=pt(bmax[ax]), p2=pt(v), hole_axis=a),
+                    count=n, from_far=True, new_kind=2)
             for i in range(len(coords) - 1):
                 add(("lin", ax, rv(coords[i + 1] - coords[i])), "hole_pitch",
                     dict(type="lin", axis=ax, p1=pt(coords[i]), p2=pt(coords[i + 1]), hole_axis=a), count=n)
@@ -277,10 +316,10 @@ def candidates(F):
         for g in F["cyl"]:
             for (tt, v, P) in g.get("quads", []):
                 if tt == t and not any(abs(v - p) < 2e-3 for p in planes) and v not in tang:
-                    tang[v] = (P, g["axis"])
+                    tang[v] = (P, g["axis"], g)
         if not tang:
             continue
-        pts = sorted([(v, None, None) for v in planes] + [(v, P, ga) for v, (P, ga) in tang.items()])
+        pts = sorted([(v, None, None) for v in planes] + [(v, P, ga) for v, (P, ga, _) in tang.items()])
         def anchor_pt(v, P):
             if P is not None:
                 return dict(P)
@@ -292,9 +331,12 @@ def candidates(F):
             ha = a1 or a2
             add(("lin", t, rv(v2 - v1)), "arc_gap", dict(type="lin", axis=t, p1=anchor_pt(v1, P1), p2=anchor_pt(v2, P2), hole_axis=ha))
         lo = rv(F["bmin"][t]); hi = rv(F["bmax"][t])
-        for v, (P, ga) in tang.items():
-            for ref in (lo, hi):
-                add(("lin", t, rv(abs(v - ref))), "arc_pos", dict(type="lin", axis=t, p1=anchor_pt(ref, None), p2=dict(P), hole_axis=ga))
+        for v, (P, ga, g) in tang.items():
+            d_lo, d_hi = abs(v - lo), abs(hi - v)
+            for ref, dd, other in ((lo, d_lo, d_hi), (hi, d_hi, d_lo)):
+                add(("lin", t, rv(dd)), "arc_pos", dict(type="lin", axis=t, p1=anchor_pt(ref, None), p2=dict(P), hole_axis=ga),
+                    pos_near=dd <= other + 1e-6, pos_sym=abs(d_lo - d_hi) < 1e-2,
+                    feat_size=g["dia"] / 2 / F["ext"][t] if F["ext"][t] else 0, feat_concave=bool(g["internal"]))
     # pockets and steps: size of each recessed/raised flat floor, and its position from the part edges
     big = max(F["ext"].values())
     seen_fl = set()
@@ -310,12 +352,18 @@ def candidates(F):
                 continue
             u = [q for q in o if q != t][0]
             P1 = {a: fl["level"], u: fl["lo"][u], t: fl["lo"][t]}; P2 = dict(P1); P2[t] = fl["hi"][t]
+            area = fl["area"] / (big * big)
+            depth = min(abs(fl["level"] - F["bmin"][a]), abs(F["bmax"][a] - fl["level"])) / F["ext"][a] if F["ext"][a] else 0
+            size = ext_t / F["ext"][t]
             add(("lin", t, rv(ext_t)), "pocket_size", dict(type="lin", axis=t, p1=P1, p2=P2, hole_axis=a),
-                count=2 if dup else 1)
-            for edge, ref in ((fl["lo"][t], F["bmin"][t]), (fl["hi"][t], F["bmax"][t])):
+                count=2 if dup else 1, feat_area=area, feat_depth=depth, feat_size=size)
+            d_lo, d_hi = fl["lo"][t] - F["bmin"][t], F["bmax"][t] - fl["hi"][t]
+            for edge, ref, dd, other in ((fl["lo"][t], F["bmin"][t], d_lo, d_hi), (fl["hi"][t], F["bmax"][t], d_hi, d_lo)):
                 if abs(edge - ref) > 0.05:
                     Q1 = dict(P1); Q1[t] = ref; Q2 = dict(P1); Q2[t] = edge
-                    add(("lin", t, rv(abs(edge - ref))), "pocket_pos", dict(type="lin", axis=t, p1=Q1, p2=Q2, hole_axis=a))
+                    add(("lin", t, rv(abs(edge - ref))), "pocket_pos", dict(type="lin", axis=t, p1=Q1, p2=Q2, hole_axis=a),
+                        pos_near=dd <= other + 1e-6, pos_sym=abs(d_lo - d_hi) < 1e-2,
+                        feat_area=area, feat_depth=depth, feat_size=size)
     # spacing between centres of equal, aligned partial arcs (e.g. the flat between two fillets)
     parts_ = [g for g in F["cyl"] if not g["full"]]
     for i, g1 in enumerate(parts_):
@@ -358,7 +406,8 @@ def candidates(F):
 
 
 SOURCES = ["overall", "level_gap", "level_pos", "hole_dia", "ext_dia", "radius_concave", "radius_convex",
-           "hole_pos", "hole_pitch", "hole_span", "bolt_circle", "angle", "angle_incl", "incl_corner", "arc_gap", "arc_pos", "arc_pitch", "pocket_size", "pocket_pos"]
+           "hole_pos", "hole_pitch", "hole_span", "bolt_circle", "angle", "angle_incl", "incl_corner", "arc_gap", "arc_pos", "arc_pitch", "pocket_size", "pocket_pos",
+           "hole_depth", "arc_ctr"]     # added later: only models trained after them know these
 
 
 def part_context(F, cands):
@@ -386,7 +435,13 @@ def feature_rows(F, cands):
                  count=c["count"], through=c["through"], internal=c["internal"], n_srcs=len(c["srcs"]),
                  is_thread=bool(c.get("thread")) and c["internal"],
                  is_round=abs(c["value"] - round(c["value"])) < 1e-6,
-                 is_half=abs(c["value"] * 2 - round(c["value"] * 2)) < 1e-6)
+                 is_half=abs(c["value"] * 2 - round(c["value"] * 2)) < 1e-6,
+                 # where a pocket / arc position is measured from, and what it locates
+                 pos_near=bool(c.get("pos_near")), pos_sym=bool(c.get("pos_sym")),
+                 feat_area=c.get("feat_area", 0.0), feat_depth=c.get("feat_depth", 0.0),
+                 feat_size=c.get("feat_size", 0.0), feat_concave=bool(c.get("feat_concave")),
+                 from_far=bool(c.get("from_far")),
+                 new_kind=int(c.get("new_kind", 0)))   # bookkeeping, not a model feature (see s2d.feedback)
         for s in SOURCES:
             r["src_" + s] = s in c["srcs"]
         r.update(ctx)

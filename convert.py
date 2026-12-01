@@ -168,7 +168,8 @@ SRC_NAME = {"overall": "overall size", "level_gap": "step", "level_pos": "step p
             "hole_pos": "hole position", "hole_pitch": "hole spacing", "hole_span": "hole span",
             "bolt_circle": "bolt circle", "angle": "angle", "angle_incl": "angled wall", "incl_corner": "angled-wall corner",
             "arc_gap": "arc step", "arc_pos": "arc position", "arc_pitch": "arc spacing", "pocket_size": "pocket size",
-            "pocket_pos": "pocket position"}
+            "pocket_pos": "pocket position", "hole_depth": "hole depth",
+            "arc_ctr": "arc centre position"}
 
 
 def cand_label(c):
@@ -187,7 +188,8 @@ def cand_label(c):
         what = f"R{v}"
     else:
         what = (spec.get("text") or "Ø<>").replace("<>", v)
-    kinds = [SRC_NAME.get(s, s) for s in sorted(c["srcs"])]
+    kinds = [SRC_NAME.get(s, s) + (" from far edge" if s == "hole_pos" and c.get("from_far") and len(c["srcs"]) == 1 else "")
+             for s in sorted(c["srcs"])]
     view = spec.get("view")
     return f"{what}  ·  {', '.join(kinds[:2])}" + (f"  ·  {view} view" if view else "")
 

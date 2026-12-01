@@ -37,7 +37,8 @@ def save_correction(out, item, keep_keys, feedback_dir=None):
     added = [k for k in keep if json.dumps(k) not in ms]
     removed = [k for k in model if json.dumps(k) not in ks]
     json.dump(dict(keep=keep, model_keep=model, added=added, removed=removed, part=p["name"], units=report["units"],
-                   saved=time.strftime("%Y-%m-%d %H:%M:%S")), open(os.path.join(d, "labels.json"), "w"), indent=1)
+                   cands_version=CANDS_VERSION, saved=time.strftime("%Y-%m-%d %H:%M:%S")),
+              open(os.path.join(d, "labels.json"), "w"), indent=1)
     return fid, len(added), len(removed)
 
 
@@ -50,11 +51,23 @@ def list_corrections(feedback_dir=None):
                   and os.path.exists(os.path.join(feedback_dir, f, "model.step")))
 
 
-class Blend:
-    """Average probability of the shipped model and a model trained on corrections (scikit-learn style)."""
+# measurements added after the shipped model was trained: only the corrections model uses them
+NEW_FEATURES = ["pos_near", "pos_sym", "feat_area", "feat_depth", "feat_size", "feat_concave", "from_far",
+                "src_hole_depth", "src_arc_ctr"]
+# version of the candidate list a correction was made with. Version 2 added hole positions from the far edge
+# and blind-hole / counterbore depths, version 3 arc and slot centre positions. A correction could only tick the kinds
+# its list offered, so training skips newer kinds there.
+CANDS_VERSION = 3
 
-    def __init__(self, base, new, w_new=0.5):
-        self.base, self.new, self.w_new = base, new, w_new
+
+class Blend:
+    """Weighted probability of the shipped model and a model trained on corrections (scikit-learn style).
+    n_base: the shipped model reads only the first n_base feature columns (newer measurements come after)."""
+
+    def __init__(self, base, new, w_new=0.5, n_base=None):
+        self.base, self.new, self.w_new, self.n_base = base, new, w_new, n_base
 
     def predict_proba(self, X):
-        return (1 - self.w_new) * self.base.predict_proba(X) + self.w_new * self.new.predict_proba(X)
+        n = getattr(self, "n_base", None)
+        Xb = X[:, :n] if n else X
+        return (1 - self.w_new) * self.base.predict_proba(Xb) + self.w_new * self.new.predict_proba(X)

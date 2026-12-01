@@ -49,13 +49,16 @@ def run(*args):
 
 
 def main():
-    from s2d.feedback import FEEDBACK_DIR, list_corrections, Blend
+    from s2d.feedback import FEEDBACK_DIR, list_corrections, Blend, NEW_FEATURES
     ap = argparse.ArgumentParser()
     ap.add_argument("--feedback", default=FEEDBACK_DIR)
     ap.add_argument("--work", default=os.path.join(ROOT, "training_runs", "feedback"))
     ap.add_argument("--per-part", type=int, default=60, help="variants per corrected part (max 384)")
     ap.add_argument("--extra-table", nargs="*", default=[], help="earlier augment_real tables to train on as well")
     ap.add_argument("--install", action="store_true", help="replace models/selector_combined.joblib")
+    ap.add_argument("--w-new", type=float, default=0.5, help="weight of the corrections model in the blend")
+    ap.add_argument("--no-new-features", action="store_true", help="train only on the shipped model's features")
+    ap.add_argument("--threshold", type=float, help="selection threshold of the saved model (default: keep)")
     a = ap.parse_args()
 
     ids = list_corrections(a.feedback)
@@ -73,6 +76,18 @@ def main():
     run(os.path.join(ROOT, "training", "relabel_real.py"), labels, a.feedback, aug)
     tables = [os.path.join(aug, "table.csv")] + a.extra_table
 
+    # corrections made before a candidate kind existed could not tick it: don't count it as "not wanted" there
+    import pandas as pd
+    from s2d.feedback import CANDS_VERSION
+    ver = {i: json.load(open(os.path.join(a.feedback, i, "labels.json"), encoding="utf-8")).get("cands_version", 1)
+           for i in ids}
+    old = {i for i, v in ver.items() if v < CANDS_VERSION}
+    t0 = pd.read_csv(tables[0])
+    if old and "new_kind" in t0.columns:
+        drop = t0.new_kind.astype(int) > t0.family.map(ver).fillna(CANDS_VERSION)
+        t0[~drop].to_csv(tables[0], index=False)
+        print(f"  {drop.sum()} rows of newer candidate kinds left out for {len(old)} corrections made before them")
+
     import joblib, numpy as np, pandas as pd
     B = joblib.load(MODEL)
     base = B["model"].base if isinstance(B["model"], Blend) else B["model"]   # always blend onto the original
@@ -81,12 +96,15 @@ def main():
     base_path = MODEL
     if isinstance(B["model"], Blend):
         base_path = os.path.join(a.work, "original_model.joblib")
-        joblib.dump(dict(B, model=base, trained_on="original model (before corrections)"), base_path)
+        nb = getattr(B["model"], "n_base", None) or len(B["features"])
+        joblib.dump(dict(B, model=base, features=list(B["features"])[:nb], threshold=0.5,
+                         trained_on="original model (before corrections)"), base_path)
 
     families = pd.concat([pd.read_csv(t, usecols=["family"]) for t in tables]).family.nunique()
     if families >= 2:
         metrics = os.path.join(a.work, "eval.json")
         run(os.path.join(ROOT, "training", "eval_lofo.py"), metrics, *tables, "--base", base_path,
+            "--new-features", "" if a.no_new_features else ",".join(NEW_FEATURES), "--w-new", str(a.w_new),
             "--test-families", ",".join(ids))
         res = json.load(open(metrics))["overall"]
         print("\nOn corrected parts, each scored by a model that did not train on it:")
@@ -101,13 +119,16 @@ def main():
 
     from sklearn.ensemble import HistGradientBoostingClassifier
     df = pd.concat([pd.read_csv(t) for t in tables], ignore_index=True)
-    for c in B["features"]:
+    base_feats = list(B["features"])[:getattr(B["model"], "n_base", None) or len(B["features"])]
+    feats = base_feats + ([] if a.no_new_features else NEW_FEATURES)
+    for c in feats:
         if c not in df.columns:
             df[c] = 0
     new = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.08, max_leaf_nodes=31, l2_regularization=1.0,
-                                         random_state=0).fit(df[B["features"]].astype(float).values, df.label.values)
+                                         random_state=0).fit(df[feats].astype(float).values, df.label.values)
     out = os.path.join(ROOT, "models", "selector_feedback.joblib")
-    joblib.dump(dict(model=Blend(base, new), features=B["features"], threshold=B["threshold"],
+    thr = a.threshold if a.threshold is not None else B["threshold"]
+    joblib.dump(dict(model=Blend(base, new, w_new=a.w_new, n_base=len(base_feats)), features=feats, threshold=thr,
                      trained_on=f"{B.get('trained_on', 'original model')}; blended with {df.part.nunique()} variants "
                                 f"of {df.family.nunique()} corrected parts ({datetime.date.today()})"), out)
     print(f"\nsaved {out}")
