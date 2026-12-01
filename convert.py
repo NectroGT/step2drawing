@@ -207,7 +207,9 @@ def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False):
     rows = feature_rows(F, C)
     X = np.array([[float(r.get(f, 0)) for f in M["features"]] for r in rows])
     prob = M["model"].predict_proba(X)[:, 1]
-    model_keep = [bool(p > M["threshold"]) for p in prob]
+    # a model only picks kinds of dimension it was trained with; newer kinds stay in the list for a person to tick
+    known = M.get("cands_version", 1)
+    model_keep = [bool(p > M["threshold"]) and c.get("new_kind", 0) <= known for c, p in zip(C, prob)]
     keep = list(model_keep)
     # Drafting rule: every hole size must carry a diameter callout, whatever the model scored it.
     forced = []

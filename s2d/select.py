@@ -29,6 +29,8 @@ def to_specs(sel):
             side = ("below" if kind == "h" else "right") if "hole_axis" not in a else ("above" if kind == "h" else "left")
             d = dict(view=view, kind=kind, p1=p2(view, a["p1"]), p2=p2(view, a["p2"]), value=c["value"],
                      name=json.dumps(c["key"]), side=side)
+            if a.get("text"):                    # a dimension with its own wording
+                d["text"] = a["text"]
             if a.get("pitch_r"):                 # spacing of two fillets: dimension right next to them
                 k2 = 1 if kind == "h" else 0
                 d["at"] = min(d["p1"][k2], d["p2"][k2]) - 1.75 * a["pitch_r"]

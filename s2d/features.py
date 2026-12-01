@@ -174,6 +174,7 @@ def extract(shape):
     return F
 
 
+
 def candidates(F):
     C = {}
     ext, bmin = F["ext"], F["bmin"]

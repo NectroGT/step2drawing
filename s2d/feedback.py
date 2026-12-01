@@ -15,8 +15,48 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FEEDBACK_DIR = os.environ.get("S2D_FEEDBACK_DIR") or os.path.join(HERE, "feedback")
 
 
+def shape_signature(step_path):
+    """Fingerprint of a part's shape that survives re-exporting: volume, surface area, face count and size
+    (in the orientation it was drawn in)."""
+    import cadquery as cq
+    sh = cq.importers.importStep(step_path)
+    solids = [s for v in sh.vals() for s in v.Solids()]
+    bb = cq.Compound.makeCompound(solids).BoundingBox()
+    return dict(volume=sum(s.Volume() for s in solids), area=sum(s.Area() for s in solids),
+                faces=sum(len(s.Faces()) for s in solids), size=[bb.xlen, bb.ylen, bb.zlen])
+
+
+def _same_shape(a, b, tol=1e-4):
+    rel = lambda x, y: abs(x - y) <= tol * max(abs(x), abs(y), 1e-9)
+    return (a["faces"] == b["faces"] and rel(a["volume"], b["volume"]) and rel(a["area"], b["area"])
+            and all(abs(x - y) <= tol * max(a["size"]) + 1e-6 for x, y in zip(a["size"], b["size"])))
+
+
+def _earlier_corrections_of(sig, name, feedback_dir, skip):
+    """Corrections of the same part saved before (same name and shape), whatever their folder is called."""
+    out = []
+    for d in list_corrections(feedback_dir):
+        if d == skip:
+            continue
+        lp = os.path.join(feedback_dir, d, "labels.json")
+        try:
+            lab = json.load(open(lp, encoding="utf-8"))
+            if lab.get("part") != name:
+                continue
+            old = lab.get("shape")
+            if old is None:                          # saved before shapes were recorded: work it out once
+                old = lab["shape"] = shape_signature(os.path.join(feedback_dir, d, "model.step"))
+                json.dump(lab, open(lp, "w", encoding="utf-8"), indent=1)
+            if _same_shape(sig, old):
+                out.append(d)
+        except Exception:
+            continue
+    return out
+
+
 def save_correction(out, item, keep_keys, feedback_dir=None):
-    """Store one corrected part. Returns (feedback id, n added, n removed)."""
+    """Store one corrected part; a correction of the same part saved earlier is replaced.
+    Returns (feedback id, n added, n removed)."""
     feedback_dir = feedback_dir or FEEDBACK_DIR
     report = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
     p = next(p for p in report["parts"] if p["item"] == item)
@@ -34,10 +74,13 @@ def save_correction(out, item, keep_keys, feedback_dir=None):
     d = os.path.join(feedback_dir, fid)
     os.makedirs(d, exist_ok=True)
     shutil.copyfile(step, os.path.join(d, "model.step"))
+    sig = shape_signature(step)
+    for old in _earlier_corrections_of(sig, p["name"], feedback_dir, skip=fid):
+        shutil.rmtree(os.path.join(feedback_dir, old), ignore_errors=True)
     added = [k for k in keep if json.dumps(k) not in ms]
     removed = [k for k in model if json.dumps(k) not in ks]
     json.dump(dict(keep=keep, model_keep=model, added=added, removed=removed, part=p["name"], units=report["units"],
-                   cands_version=CANDS_VERSION, saved=time.strftime("%Y-%m-%d %H:%M:%S")),
+                   cands_version=CANDS_VERSION, shape=sig, saved=time.strftime("%Y-%m-%d %H:%M:%S")),
               open(os.path.join(d, "labels.json"), "w"), indent=1)
     return fid, len(added), len(removed)
 
@@ -55,9 +98,9 @@ def list_corrections(feedback_dir=None):
 NEW_FEATURES = ["pos_near", "pos_sym", "feat_area", "feat_depth", "feat_size", "feat_concave", "from_far",
                 "src_hole_depth", "src_arc_ctr"]
 # version of the candidate list a correction was made with. Version 2 added hole positions from the far edge
-# and blind-hole / counterbore depths, version 3 arc and slot centre positions. A correction could only tick the kinds
-# its list offered, so training skips newer kinds there.
-CANDS_VERSION = 3
+# and blind-hole / counterbore depths, version 3 arc and slot centre positions (version 4 briefly offered edge
+# chamfers, since removed). A correction could only tick the kinds its list offered, so training skips newer kinds.
+CANDS_VERSION = 4
 
 
 class Blend:

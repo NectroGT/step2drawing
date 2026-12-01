@@ -128,7 +128,9 @@ def main():
                                          random_state=0).fit(df[feats].astype(float).values, df.label.values)
     out = os.path.join(ROOT, "models", "selector_feedback.joblib")
     thr = a.threshold if a.threshold is not None else B["threshold"]
+    known = max(ver.values()) if ver else 1          # kinds of dimension at least one correction could tick
     joblib.dump(dict(model=Blend(base, new, w_new=a.w_new, n_base=len(base_feats)), features=feats, threshold=thr,
+                     cands_version=known,
                      trained_on=f"{B.get('trained_on', 'original model')}; blended with {df.part.nunique()} variants "
                                 f"of {df.family.nunique()} corrected parts ({datetime.date.today()})"), out)
     print(f"\nsaved {out}")
