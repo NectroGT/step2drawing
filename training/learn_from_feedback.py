@@ -29,7 +29,7 @@ def snap_labels(fb_dir, ids):
         C = [tuple(c["key"]) for c in candidates(extract(cq.importers.importStep(os.path.join(fb_dir, fid, "model.step"))))]
         keep = []
         for k in lab["keep"]:
-            same = [c for c in C if c[0] == k[0] and (k[0] != "lin" or c[1] == k[1])]
+            same = [c for c in C if c[0] == k[0] and (k[0] not in ("lin", "cham") or c[1] == k[1])]   # axis matters for both
             best = min(same, key=lambda c: abs(c[-1] - k[-1]), default=None)
             if best is not None and abs(best[-1] - k[-1]) <= 0.002 and list(best) not in keep:
                 keep.append(list(best))

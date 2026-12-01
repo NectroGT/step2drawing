@@ -78,9 +78,12 @@ def to_specs(sel):
     for d in lin:
         k = 0 if d["kind"] == "h" else 1
         lo, hi = sorted((d["p1"][k], d["p2"][k])); tol = max(0.02, 2e-4 * d["value"])
-        if not any(u["view"] == d["view"] and u["kind"] == d["kind"] and abs(u["_lo"] - lo) < tol
-                   and abs(u["_hi"] - hi) < tol for u in uniq):
+        dup = [i for i, u in enumerate(uniq) if u["view"] == d["view"] and u["kind"] == d["kind"]
+               and abs(u["_lo"] - lo) < tol and abs(u["_hi"] - hi) < tol]
+        if not dup:
             uniq.append(dict(d, _lo=lo, _hi=hi))
+        elif d.get("text") and not uniq[dup[0]].get("text"):    # keep the worded one (e.g. "0.16 X 45°")
+            uniq[dup[0]] = dict(d, _lo=lo, _hi=hi)
     lin = [{k_: v_ for k_, v_ in d.items() if k_ not in ("_lo", "_hi")} for d in uniq]
     # stack linear dims in tiers per (view, side): shortest closest to the part
     groups = {}

@@ -13,7 +13,34 @@ short_description: Upload a STEP file, get dimensioned drawings (PDF/DXF)
 
 # ConnectIQ 3D to Engineering Drawing
 
-Give it a `.stp` / `.step` file and you get a dimensioned drawing set back (PDF + DXF). Dimensions are picked by a trained model (gradient-boosted classifier over candidate dimensions), trained on 3,500 variants of 35 hand-reviewed real parts (weighted ×3) plus 2,999 synthetic parts. It also handles angled walls, countersinks and arc-edge dimensions, and turns extruded parts so their profile is the front view.
+Give it a 3D model (`.stp` / `.step`) and you get a 2D dimensioned drawing set back (PDF + DXF). Dimensions are picked by a trained model (gradient-boosted classifier over candidate dimensions), trained on 3,500 variants of 35 hand-reviewed real parts (weighted ×3) and 2,999 synthetic parts, then refined with corrections people made in the web app. It also handles angled walls, countersinks, chamfers and arc-edge dimensions, straightens parts that sit at an angle in the file, and turns extruded parts so their profile is the front view.
+
+> **⚠️ Experimental.** This tool is still being developed and its drawings are a starting point, not a finished drawing. **Check every sheet before using it for manufacturing.**
+
+### How accurate is it?
+
+Every part has many possible dimensions (sizes, positions, holes, radii, angles...). The model chooses which ones go on the drawing. Measured on parts it was *not* trained on:
+
+| | Score |
+|---|---|
+| Dimensions it draws that a drafter would keep (precision) | about **87%** |
+| Dimensions a drafter wants that it draws (recall) | about **77%** |
+| Overall (F1, the balance of the two) | about **81%** |
+| Sheets that need no changes at all | about **1 in 7** |
+
+In practice: expect to **add a few missing dimensions** to most sheets (it is more likely to leave a dimension out than to add a wrong one), and occasionally remove one. Weakest areas: very complex parts, pocket and arc positions, and chamfers (it finds about 9 in 10 of the chamfers a drafter wants, but about 1 in 3 of the chamfers it adds is unnecessary).
+
+These scores come from 31 parts corrected in the web app, each scored by a model that did not see it during training (the model before those corrections scored about 77% F1 on the same parts). On the original 35 hand-reviewed parts the first model scored about 83% F1.
+
+### How it gets better
+
+Accuracy improves with corrections:
+1. Make drawings in the web app and open **Correct dimensions and teach the model**.
+2. Tick the dimensions the drawing should show and untick the wrong ones. The sheet updates as you click.
+3. Send the correction (with consent). It is saved as a training example. Sending the same part again replaces the earlier correction.
+4. Retrain with `python training/learn_from_feedback.py`. It reports the old and new scores side by side before anything is installed.
+
+The most useful corrections are parts unlike the ones already corrected, and parts where the drawing was clearly wrong. Leaving a wrong option unticked teaches the model as much as ticking a right one. See [section 5](#5-improving-the-model) for details.
 
 
 ## Use it in the browser
@@ -67,10 +94,11 @@ For each STEP file, in `<output>/<file name>/`:
 
 ## 4. Limits: always review before release
 
-- **Dimensions are chosen by the model** (about 80% right on parts it never saw). Check every sheet, then delete or add dimensions in the DXF.
-- **Complex parts** (more than 120 candidate dimensions, flagged in the output) need manual cleanup.
+- **Dimensions are chosen by the model** (about 81% F1 on parts it never saw, see [How accurate is it?](#how-accurate-is-it)). Check every sheet, then add or delete dimensions in the web app's correction list or in the DXF.
+- **Complex parts** (more than 120 candidate dimensions, flagged in `report.json`) need manual cleanup.
 - **Tolerances, material and GD&T** in the title block are placeholders.
-- **Parts must be axis-aligned.** Features that aren't along X, Y or Z are ignored.
+- **Parts at an odd angle** in the file (5° or more) are straightened before drawing. Features at compound angles (not along X, Y or Z once straightened) are not dimensioned.
+- **Chamfers** are found on flat corner cuts (25–65°) and on the ends of round parts. The model picks most of them; check for extra chamfer callouts and untick them in the correction list.
 - **Scale:** each sheet of the drawing set is printed on A3 at a standard scale (1:1, 1:2, 2:1, 1:5 ...), the one its title block states, with CAD line weights (0.5 mm edges, 0.25 mm dashed hidden lines, 0.18 mm dimensions) and real, searchable text. The one-sheet PDF fits each part into its cell, so it says "NTS". Read values from the dimensions anyway.
 
 Speed: a small assembly takes about 10 s; a 130-solid machine base about 3 minutes.

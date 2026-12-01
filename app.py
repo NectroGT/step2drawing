@@ -11,13 +11,15 @@ from convert import convert, redraw_part, rebuild_pdfs, HERE
 from s2d.compose import render
 from s2d.feedback import save_correction, list_corrections
 
-MODEL = joblib.load(os.path.join(HERE, "models", "selector_combined.joblib"))
+# S2D_MODEL: try another model (e.g. models/selector_feedback.joblib) without installing it
+MODEL_PATH = os.environ.get("S2D_MODEL") or os.path.join(HERE, "models", "selector_combined.joblib")
+MODEL = joblib.load(MODEL_PATH)
 MAX_MB = 50
 UNIT_CHOICES = ["From file", "mm", "inch", "cm", "m"]
 UNIT_MM = {"inch": 25.4, "mm": 1.0, "cm": 10.0, "m": 1000.0}
 _CACHE = collections.OrderedDict()     # (file hash, units, model) -> finished result; same upload again is instant
 _CACHE_MAX = 20
-_MODEL_ID = os.path.getmtime(os.path.join(HERE, "models", "selector_combined.joblib"))
+_MODEL_ID = (MODEL_PATH, os.path.getmtime(MODEL_PATH))
 with open(os.path.join(HERE, "assets", "logo.png"), "rb") as _f:
     LOGO = "data:image/png;base64," + base64.b64encode(_f.read()).decode()
 

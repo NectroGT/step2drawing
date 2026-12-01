@@ -169,7 +169,7 @@ SRC_NAME = {"overall": "overall size", "level_gap": "step", "level_pos": "step p
             "bolt_circle": "bolt circle", "angle": "angle", "angle_incl": "angled wall", "incl_corner": "angled-wall corner",
             "arc_gap": "arc step", "arc_pos": "arc position", "arc_pitch": "arc spacing", "pocket_size": "pocket size",
             "pocket_pos": "pocket position", "hole_depth": "hole depth",
-            "arc_ctr": "arc centre position"}
+            "arc_ctr": "arc centre position", "chamfer": "chamfer"}
 
 
 def cand_label(c):

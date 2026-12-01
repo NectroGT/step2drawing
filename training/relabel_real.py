@@ -43,7 +43,7 @@ for m in man:
             a = AX.index(k[1]); j = perm.index(a); flipped = signs[j] < 0
             purely_pos = c0["srcs"] <= POSITIONAL
             v = (ext[k[1]] - k[2]) if (flipped and purely_pos) else k[2]
-            want_kind, want_axis, want_v = "lin", AX[j], v * s
+            want_kind, want_axis, want_v = k[0], AX[j], v * s          # "lin", or "cham" (a chamfer's leg)
             if "incl_corner" in c0["srcs"] and flipped:     # mirrored corner pairs keep their value
                 want_v = [v * s, k[2] * s]
         best, bd = None, 1e9

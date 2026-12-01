@@ -171,7 +171,122 @@ def extract(shape):
         F["incl"] = _inclined(comp, F)
     except Exception:
         F["incl"] = dict(angles=[], corners=[], csk={})
+    try:
+        F["chamfers"] = _chamfers(comp, F)
+    except Exception:
+        F["chamfers"] = []
     return F
+
+
+def _chamfers(comp, F):
+    """Edge chamfers: small flat faces cutting a corner at 25-65 deg, seen edge-on in one view (normal in a principal
+    plane, off the axes). Rounded edges are cylinders, not flat faces, so they never count. One entry per distinct
+    chamfer size and view: legs along the view's two axes, count, and the 3D ends of one example face."""
+    big = max(F["ext"].values())
+    VIEW_OF = {"z": ("x", "y"), "y": ("x", "z"), "x": ("y", "z")}     # zero axis -> the view's (h, v) axes
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.TopExp import TopExp
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    emap = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(comp.wrapped, TopAbs_EDGE, TopAbs_FACE, emap)
+
+    def neighbours(f):
+        """normals of the flat faces sharing an edge with f, and the axes of neighbouring cylinders"""
+        flat, cyl_ax = [], []
+        for e in f.Edges():
+            i = emap.FindIndex(e.wrapped)
+            if not i:
+                continue
+            for g in emap.FindFromIndex(i):
+                g = cq.Face(g)
+                if g.wrapped.IsSame(f.wrapped):
+                    continue
+                if g.geomType() == "PLANE":
+                    nn = g.normalAt(g.Center()); flat.append({"x": nn.x, "y": nn.y, "z": nn.z})
+                elif g.geomType() == "CYLINDER":
+                    dd = BRepAdaptor_Surface(g.wrapped).Cylinder().Axis().Direction()
+                    cyl_ax.append(axis_of((dd.X(), dd.Y(), dd.Z())))
+        return flat, cyl_ax
+
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_IN
+    from OCP.gp import gp_Pnt
+    solids = comp.Solids() if hasattr(comp, "Solids") else [comp]
+
+    def faces_open_air(f, n, size):
+        """a line out of the face's middle along its outward normal stays clear of the part (a real chamfer).
+        Steps start small (a tenth of the face) and double, out to the part's size."""
+        c = f.Center()
+        d = 0.1 * size
+        while d <= big:
+            q = c + n * d; d *= 1.6
+            p = gp_Pnt(q.x, q.y, q.z)
+            for so in solids:
+                cl = BRepClass3d_SolidClassifier(so.wrapped, p, 1e-6)
+                if cl.State() == TopAbs_IN:
+                    return False
+        return True
+
+    groups = {}
+    for f in comp.Faces():
+        if f.geomType() != "PLANE":
+            continue
+        nv = f.normalAt(f.Center()); n = {"x": nv.x, "y": nv.y, "z": nv.z}
+        zero = [a for a in AX if abs(n[a]) < 1e-6]
+        if len(zero) != 1:
+            continue
+        h, v = VIEW_OF[zero[0]]
+        P = [{"x": p.x, "y": p.y, "z": p.z} for p in (vx.Center() for vx in f.Vertices())]
+        dh = max(p[h] for p in P) - min(p[h] for p in P); dv = max(p[v] for p in P) - min(p[v] for p in P)
+        if min(dh, dv) < 0.05 or math.hypot(dh, dv) >= 0.12 * big:      # not a small corner cut
+            continue
+        if not 25 <= math.degrees(math.atan2(dv, dh)) <= 65:            # drafts and tapers are not chamfers
+            continue
+        # a chamfer cuts a corner: a neighbour is a face square to h or v, or a round face seen end-on in this
+        # view (a lead-in off a curve). A hex socket's walls only meet each other and the socket floor.
+        flat, cyl_ax = neighbours(f)
+        if not (any(abs(abs(q[h]) - 1) < 1e-6 or abs(abs(q[v]) - 1) < 1e-6 for q in flat) or zero[0] in cyl_ax):
+            continue
+        if not faces_open_air(f, nv, math.hypot(dh, dv)):   # inside a socket or slot: the opposite wall is in the way
+            continue
+        k = (zero[0], h, v, rv(dh), rv(dv))
+        if k not in groups:
+            a = min(P, key=lambda p: (p[h], p[v])); b = max(P, key=lambda p: (p[h], p[v]))
+            groups[k] = dict(view_axis=zero[0], h=h, v=v, dh=dh, dv=dv, n=0, p1=a, p2=b)
+        groups[k]["n"] += 1
+    # round parts: a chamfer on an outside edge (e.g. the end of a pin) is a short cone on the part's axis
+    from OCP.GeomAbs import GeomAbs_Cone
+    full_out = [g for g in F["cyl"] if g["full"] and not g["internal"]]
+    for f in comp.Faces():
+        s = BRepAdaptor_Surface(f.wrapped)
+        if s.GetType() != GeomAbs_Cone:
+            continue
+        cone = s.Cone(); d = cone.Axis().Direction(); a = axis_of((d.X(), d.Y(), d.Z()))
+        if not a:
+            continue
+        semi = abs(math.degrees(cone.SemiAngle()))
+        if not 25 <= semi <= 65:
+            continue
+        bb = f.BoundingBox()
+        lo, hi = {"x": (bb.xmin, bb.xmax), "y": (bb.ymin, bb.ymax), "z": (bb.zmin, bb.zmax)}[a]
+        o = [t for t in AX if t != a]
+        loc = cone.Axis().Location(); pc = {"x": loc.X(), "y": loc.Y(), "z": loc.Z()}
+        r_out = max((bb.xmax - bb.xmin), (bb.ymax - bb.ymin), (bb.zmax - bb.zmin)) / 2
+        # only outside edges: the cone continues a coaxial outside cylinder of about its largest radius
+        if not any(g["axis"] == a and abs(g["c"][0] - pc[o[0]]) < 1e-3 and abs(g["c"][1] - pc[o[1]]) < 1e-3
+                   and abs(g["dia"] / 2 - r_out) < 0.02 * big for g in full_out):
+            continue
+        axial = hi - lo
+        if axial < 0.05 or axial >= 0.12 * big:
+            continue
+        p1 = {a: lo, o[0]: pc[o[0]] + r_out, o[1]: pc[o[1]]}; p2 = dict(p1); p2[a] = hi
+        k = ("cone", a, rv(axial), rv(semi, 1))
+        if k not in groups:
+            groups[k] = dict(view_axis=None, h=a, v=o[0], dh=axial, dv=axial * math.tan(math.radians(semi)),
+                             n=0, p1=p1, p2=p2, axial=a)
+        groups[k]["n"] += 1
+    return list(groups.values())
 
 
 
@@ -390,6 +505,25 @@ def candidates(F):
         h, v, n = VAX[dm["view"]]
         P1 = {h: dm["p1"][0], v: dm["p1"][1], n: F["bmax"][n]}; P2 = {h: dm["p2"][0], v: dm["p2"][1], n: F["bmax"][n]}
         add(("lin", dm["ax"], rv(dm["value"])), "incl_corner", dict(type="lin", axis=dm["ax"], p1=P1, p2=P2, hole_axis=n))
+    # edge chamfers, called out as "C X 45°" (or "C X A°") across the chamfer in the view that sees it edge-on
+    for ch in F.get("chamfers", []):
+        leg, other, ax = (ch["dh"], ch["dv"], ch["h"]) if ch["dh"] >= ch["dv"] else (ch["dv"], ch["dh"], ch["v"])
+        a45 = abs(ch["dh"] - ch["dv"]) < 1e-3
+        ang = 45 if a45 else round(math.degrees(math.atan2(other, leg)), 1)
+        text = (f"{ch['n']}X " if ch["n"] > 1 else "") + ("<> X 45°" if a45 else f"<> X {ang:g}°")
+        if ch.get("axial"):                       # cone on a round part: axial length X angle from the axis
+            ax, leg = ch["axial"], ch["dh"]
+            a45 = abs(ch["dh"] - ch["dv"]) < 1e-3 * max(1, ch["dh"])
+            ang = round(math.degrees(math.atan2(ch["dv"], ch["dh"])), 1)
+            text = (f"{ch['n']}X " if ch["n"] > 1 else "") + ("<> X 45°" if a45 else f"<> X {ang:g}°")
+            anchor = dict(type="lin", axis=ax, p1=dict(ch["p1"]), p2=dict(ch["p2"]), text=text)
+        else:
+            p1 = dict(ch["p1"]); p2 = dict(p1); p2[ax] = ch["p2"][ax]
+            anchor = dict(type="lin", axis=ax, p1=p1, p2=p2, hole_axis=ch["view_axis"], text=text)
+        # named by the view axis (flat chamfers) or the round part's axis (cones): stable, unlike the leg axis,
+        # which for equal 45 deg legs comes down to rounding
+        key_ax = ch.get("axial") or ch["view_axis"]
+        add(("cham", key_ax, rv(leg)), "chamfer", anchor, count=ch["n"], feat_size=leg / big, new_kind=5)
     # countersinks on hole diameters (thread-entry chamfers excluded)
     for (ax, dia), v in inc["csk"].items():
         c = C.get(("dia", dia))
@@ -408,7 +542,7 @@ def candidates(F):
 
 SOURCES = ["overall", "level_gap", "level_pos", "hole_dia", "ext_dia", "radius_concave", "radius_convex",
            "hole_pos", "hole_pitch", "hole_span", "bolt_circle", "angle", "angle_incl", "incl_corner", "arc_gap", "arc_pos", "arc_pitch", "pocket_size", "pocket_pos",
-           "hole_depth", "arc_ctr"]     # added later: only models trained after them know these
+           "hole_depth", "arc_ctr", "chamfer"]     # added later: only models trained after them know these
 
 
 def part_context(F, cands):

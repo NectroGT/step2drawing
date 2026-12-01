@@ -96,11 +96,11 @@ def list_corrections(feedback_dir=None):
 
 # measurements added after the shipped model was trained: only the corrections model uses them
 NEW_FEATURES = ["pos_near", "pos_sym", "feat_area", "feat_depth", "feat_size", "feat_concave", "from_far",
-                "src_hole_depth", "src_arc_ctr"]
+                "src_hole_depth", "src_arc_ctr", "src_chamfer"]
 # version of the candidate list a correction was made with. Version 2 added hole positions from the far edge
-# and blind-hole / counterbore depths, version 3 arc and slot centre positions (version 4 briefly offered edge
-# chamfers, since removed). A correction could only tick the kinds its list offered, so training skips newer kinds.
-CANDS_VERSION = 4
+# and blind-hole / counterbore depths, version 3 arc and slot centre positions, version 5 edge chamfers (version 4
+# offered none). A correction could only tick the kinds its list offered, so training skips newer kinds there.
+CANDS_VERSION = 5
 
 
 class Blend:
