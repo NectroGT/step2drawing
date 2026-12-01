@@ -77,16 +77,22 @@ def main():
     B = joblib.load(MODEL)
     base = B["model"].base if isinstance(B["model"], Blend) else B["model"]   # always blend onto the original
 
+    # score against the original model: an installed update has already seen these parts, so it would look too good
+    base_path = MODEL
+    if isinstance(B["model"], Blend):
+        base_path = os.path.join(a.work, "original_model.joblib")
+        joblib.dump(dict(B, model=base, trained_on="original model (before corrections)"), base_path)
+
     families = pd.concat([pd.read_csv(t, usecols=["family"]) for t in tables]).family.nunique()
     if families >= 2:
         metrics = os.path.join(a.work, "eval.json")
-        run(os.path.join(ROOT, "training", "eval_lofo.py"), metrics, *tables, "--base", MODEL,
+        run(os.path.join(ROOT, "training", "eval_lofo.py"), metrics, *tables, "--base", base_path,
             "--test-families", ",".join(ids))
         res = json.load(open(metrics))["overall"]
         print("\nOn corrected parts, each scored by a model that did not train on it:")
         for r in ("base", "blend"):
             s = res[r]
-            print(f"  {'current model' if r == 'base' else 'updated model':14s} precision {s['precision']:.1%}  "
+            print(f"  {'original model' if r == 'base' else 'updated model':14s} precision {s['precision']:.1%}  "
                   f"recall {s['recall']:.1%}  F1 {s['f1']:.1%}  sheets exactly right {s['exact']:.1%}")
         if res["blend"]["f1"] < res["base"]["f1"]:
             print("  ! the update scores lower than the current model; collect more corrections before installing")
