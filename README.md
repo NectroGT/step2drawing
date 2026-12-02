@@ -24,12 +24,12 @@ Every part has many possible dimensions (sizes, positions, holes, radii, angles.
 |---|---|
 | Dimensions it draws that a drafter would keep (precision) | about **85%** |
 | Dimensions a drafter wants that it draws (recall) | about **69%** |
-| Overall (F1, the balance of the two) | about **77%** |
-| Sheets that need no changes at all | about **1 in 13** |
+| Overall (F1, the balance of the two) | about **76%** |
+| Sheets that need no changes at all | about **1 in 35** |
 
 In practice: expect to **add a few missing dimensions** to most sheets (it is more likely to leave a dimension out than to add a wrong one), and occasionally remove one. Weakest areas: large plates with many holes and pockets (about 50–60% F1), very complex parts, and chamfers (it finds about 9 in 10 of the chamfers a drafter wants, but about 1 in 3 of the chamfers it adds is unnecessary).
 
-These scores come from 35 parts corrected in the web app, each scored by a model that did not see it during training (the model before those corrections scored about 72% F1 on the same parts). The latest corrections added several hard plates, which lowered the average but taught the model the most. On the original 35 hand-reviewed parts the first model scored about 83% F1.
+These scores come from 35 parts corrected in the web app, each scored by a model that did not see it during training (the model before those corrections scored about 69% F1 on the same parts). The latest corrections added several hard plates, which lowered the average but taught the model the most. On the original 35 hand-reviewed parts the first model scored about 83% F1.
 
 ### How it gets better
 
@@ -93,7 +93,7 @@ For each STEP file, in `<output>/<file name>/`:
 
 ## 4. Limits: always review before release
 
-- **Dimensions are chosen by the model** (about 77% F1 on parts it never saw, see [How accurate is it?](#how-accurate-is-it)). Check every sheet, then add or delete dimensions in the web app's correction list or in the DXF.
+- **Dimensions are chosen by the model** (about 76% F1 on parts it never saw, see [How accurate is it?](#how-accurate-is-it)). Check every sheet, then add or delete dimensions in the web app's correction list or in the DXF.
 - **Complex parts** (more than 120 candidate dimensions, flagged in `report.json`) need manual cleanup.
 - **Tolerances, material and GD&T** in the title block are placeholders.
 - **Parts at an odd angle** in the file (5° or more) are straightened before drawing. Features at compound angles (not along X, Y or Z once straightened) are not dimensioned.
