@@ -1,6 +1,5 @@
 ---
 title: ConnectIQ 3D to Engineering Drawing
-emoji: 📐
 colorFrom: blue
 colorTo: gray
 sdk: gradio
