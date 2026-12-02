@@ -194,19 +194,43 @@ def cand_label(c):
     return f"{what}  ·  {', '.join(kinds[:2])}" + (f"  ·  {view} view" if view else "")
 
 
-def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False):
-    """Draw one part. keep_keys: list of candidate keys chosen by a person (overrides the model's choice)."""
-    if oriented:
-        turned = False
+# Analysed parts (geometry, candidates, model scores) by drawing folder and model, so redrawing a part with a
+# different dimension choice (each tick in the web app's correction list) skips reading and analysing it again.
+_ANALYSIS = collections.OrderedDict()
+_ANALYSIS_MAX = 64
+
+
+def _analysis_key(folder, M):
+    return (os.path.abspath(folder), id(M))
+
+
+def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False, preview=False):
+    """Draw one part. keep_keys: list of candidate keys chosen by a person (overrides the model's choice).
+    solid may be None when the part was drawn before in this process (its analysis is reused).
+    preview: only the sheet (DXF + a lighter preview image); the frameless copy for the one-sheet PDF is
+    left for later (see finish_part)."""
+    hit = _ANALYSIS.get(_analysis_key(folder, M))
+    if hit is not None and (solid is None or oriented):
+        solid, turned, shape, F, C, prob, comp = hit
+        _ANALYSIS.move_to_end(_analysis_key(folder, M))
     else:
-        solid, turned = orient(solid)
-    shape = cq.Workplane().add(solid)
-    F = extract(shape); C = candidates(F)
-    if not C:
-        raise ValueError("no measurable features found")
-    rows = feature_rows(F, C)
-    X = np.array([[float(r.get(f, 0)) for f in M["features"]] for r in rows])
-    prob = M["model"].predict_proba(X)[:, 1]
+        if solid is None:
+            raise ValueError("part not analysed yet")
+        if oriented:
+            turned = False
+        else:
+            solid, turned = orient(solid)
+        shape = cq.Workplane().add(solid)
+        F = extract(shape); C = candidates(F)
+        if not C:
+            raise ValueError("no measurable features found")
+        rows = feature_rows(F, C)
+        X = np.array([[float(r.get(f, 0)) for f in M["features"]] for r in rows])
+        prob = M["model"].predict_proba(X)[:, 1]
+        comp = cq.Compound.makeCompound([solid])       # one object per part: its 2D views are projected once
+        _ANALYSIS[_analysis_key(folder, M)] = (solid, turned, shape, F, C, prob, comp)
+        while len(_ANALYSIS) > _ANALYSIS_MAX:
+            _ANALYSIS.popitem(last=False)
     # a model only picks kinds of dimension it was trained with; newer kinds stay in the list for a person to tick
     known = M.get("cands_version", 1)
     model_keep = [bool(p > M["threshold"]) and c.get("new_kind", 0) <= known for c, p in zip(C, prob)]
@@ -251,19 +275,26 @@ def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False):
             tiers[(d["view"], d["side"])] = tiers.get((d["view"], d["side"]), 0) + 1
             dims.append(dict(d, tier=tiers[(d["view"], d["side"])]))
     n_rule = len(dims) - len(base_dims)
-    part = dict(shape=cq.Compound.makeCompound([solid]), family=name, dims=dims, units=unit,
+    part = dict(shape=comp, family=name, dims=dims, units=unit,
                 centers=hole_centers(F), axes=axes, notes=[])
     # an upright turned part's side view is its front view again: leave it out (as turned parts are drawn)
     on_right = any(x.get("view") == "right" for x in dims + part["centers"] + axes)
     if turned_axis(solid) == "z" and not on_right:
         part["skip_views"] = ("right",)
     os.makedirs(folder, exist_ok=True)
+    dpi = 80 if preview else 110
     try:
-        make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"))
+        make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"), png_dpi=dpi)
     except Exception:                                # never lose a drawing to the rule-based extras
         part["dims"] = base_dims; n_rule = 0
-        make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"))
-    make_drawing(dict(part), name, os.path.join(folder, "drawing_bare.dxf"), None, frame=False)
+        make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"), png_dpi=dpi)
+    stale = os.path.join(folder, "bare_stale")
+    if preview:                                       # the one-sheet copy catches up in finish_part
+        open(stale, "w").close()
+    else:
+        make_drawing(dict(part), name, os.path.join(folder, "drawing_bare.dxf"), None, frame=False)
+        if os.path.exists(stale):
+            os.remove(stale)
     if not oriented:
         cq.exporters.export(shape, os.path.join(folder, "part.step"))
     info = dict(n_candidates=len(C), n_selected=len(sel), n_rule_dims=n_rule,
@@ -279,19 +310,37 @@ def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False):
     return F, info
 
 
-def redraw_part(out, item, keep_keys, M, rebuild=True):
-    """Redraw one part of a finished conversion with a person's dimension choice, then rebuild the PDFs."""
+def _part_solid(folder, M):
+    """None when the part's analysis is still in memory (no need to read its STEP again)."""
+    if _analysis_key(folder, M) in _ANALYSIS:
+        return None
+    shape = cq.importers.importStep(os.path.join(folder, "part.step"))
+    return [s for v in shape.vals() for s in v.Solids()][0]
+
+
+def redraw_part(out, item, keep_keys, M, rebuild=True, preview=False):
+    """Redraw one part of a finished conversion with a person's dimension choice, then rebuild the PDFs.
+    preview: quick redraw of the sheet only (for each tick in the correction list)."""
     report = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
     p = next(p for p in report["parts"] if p["item"] == item)
     folder = os.path.join(out, p["folder"])
-    shape = cq.importers.importStep(os.path.join(folder, "part.step"))
-    solid = [s for v in shape.vals() for s in v.Solids()][0]
-    _, info = draw_part(solid, p["name"], report["units"], M, folder, keep_keys=keep_keys, oriented=True)
+    _, info = draw_part(_part_solid(folder, M), p["name"], report["units"], M, folder, keep_keys=keep_keys,
+                        oriented=True, preview=preview)
     p["selected"] = info["n_selected"]; p["edited"] = True
     json.dump(report, open(os.path.join(out, "report.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     if rebuild:
         rebuild_pdfs(out, report)
     return report
+
+
+def finish_parts(out, report, M):
+    """Parts redrawn as quick previews get their full-quality preview and one-sheet copy before the PDFs."""
+    for p in report["parts"]:
+        folder = os.path.join(out, p["folder"])
+        if os.path.exists(os.path.join(folder, "bare_stale")):
+            cands = json.load(open(os.path.join(folder, "candidates.json"), encoding="utf-8"))
+            draw_part(_part_solid(folder, M), p["name"], report["units"], M, folder,
+                      keep_keys=[c["key"] for c in cands if c["drawn"]], oriented=True)
 
 
 def rebuild_pdfs(out, report):

@@ -145,7 +145,7 @@ def _projected(shape):
             if gk not in seen:
                 seen.add(gk); hg.append(g)
         proj[v] = (vg, hg)
-    if len(_PROJ) > 6:
+    if len(_PROJ) > 32:
         _PROJ.clear()
     _PROJ[key] = (shape, proj)
     return proj
@@ -213,7 +213,7 @@ def drawing_scale(size, units):
     return 5 if mm < 20 else 2 if mm < 50 else 1
 
 
-def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None, _depth=0):
+def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None, _depth=0, png_dpi=110):
     part_in = part
     shift = _shift or {}
     shape = part["shape"].val() if hasattr(part["shape"], "val") else part["shape"]
@@ -655,7 +655,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             if v_ in need:
                 ox, oy = tot.get("iso", (0.0, 0.0))
                 tot["iso"] = (ox + max(need[v_][0], 0.0), oy + max(need[v_][1], 0.0))
-        return make_drawing(part_in, part_id, dxf_path, png_path, frame, _shift=tot, _depth=_depth + 1)
+        return make_drawing(part_in, part_id, dxf_path, png_path, frame, _shift=tot, _depth=_depth + 1, png_dpi=png_dpi)
 
     # view names, centred under each view and its dimensions
     for gv in views:
@@ -710,5 +710,5 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         import matplotlib.pyplot as plt
         kp = 355.6 / (X1 - X0)
         fig = sheet_figure(doc, k=kp, page=((X1 - X0) * kp, (Y1 - Y0) * kp), extents=(X0, Y0, X1, Y1))
-        fig.savefig(png_path, dpi=110, facecolor="white"); plt.close(fig)
+        fig.savefig(png_path, dpi=png_dpi, facecolor="white"); plt.close(fig)
     return placed

@@ -7,7 +7,7 @@ import base64, collections, glob, hashlib, html, json, os, shutil, tempfile, uui
 import gradio as gr
 import joblib
 
-from convert import convert, redraw_part, rebuild_pdfs, HERE
+from convert import convert, redraw_part, rebuild_pdfs, finish_parts, HERE
 from s2d.compose import render
 from s2d.feedback import save_correction, list_corrections
 
@@ -150,30 +150,34 @@ def pick_part(out, item):
 
 
 def redraw(out, item, chosen):
-    """On every tick: redraw this part's sheet only (fast); the PDFs follow in rebuild()."""
+    """On every tick: a quick redraw of this part's sheet only (its analysis is reused). The PDFs and ZIP follow
+    in rebuild(): on Update, on switching part, or on sending the correction."""
     if not out or item is None:
         raise gr.Error("Make drawings first.")
     if not chosen:
         raise gr.Error("Keep at least one dimension ticked.")
     try:
-        redraw_part(out, item, [json.loads(k) for k in chosen], MODEL, rebuild=False)
+        redraw_part(out, item, [json.loads(k) for k in chosen], MODEL, rebuild=False, preview=True)
     except Exception as e:
         raise gr.Error(f"Redraw failed: {type(e).__name__}: {e}")
     for k in [k for k, v in _CACHE.items() if v[3] == out]:      # this result is no longer the model's own
         _CACHE.pop(k)
     _, png, _ = _load_part(out, item)
-    return png, (f'<div class="s2d-note">Drawn with {len(chosen)} dimensions. Updating the PDFs and ZIP…</div>')
+    return png, (f'<div class="s2d-note">Drawn with {len(chosen)} dimensions. The PDFs and ZIP update when you '
+                 'press <b>Update PDFs and ZIP</b>, switch part or send the correction.</div>'), True
 
 
-def rebuild(out, chosen):
-    if not out:
-        return gr.File(), gr.Gallery(), ""
+def rebuild(out, dirty):
+    """Bring the PDFs, ZIP and sheet previews up to date after quick redraws (nothing to do if none)."""
+    if not out or not dirty:
+        return gr.update(), gr.update(), gr.update(), False
     r = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
+    finish_parts(out, r, MODEL)
     rebuild_pdfs(out, r)
     files, previews = _outputs(out, r)
     return (gr.File(value=files, visible=True), gr.Gallery(value=previews, visible=True),
-            f'<div class="s2d-note">Drawn with {len(chosen)} dimensions. The PDFs and ZIP are up to date. '
-            'When it looks right, send the correction below so the model can learn from it.</div>')
+            '<div class="s2d-note">The PDFs and ZIP are up to date. When the drawing looks right, send the '
+            'correction so the model can learn from it.</div>', False)
 
 
 def send(out, item, chosen, consent):
@@ -325,18 +329,24 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
                 part_png = gr.Image(label="This part's sheet", type="filepath", interactive=False, height=520)
         consent = gr.Checkbox(label="I agree to this part's 3D geometry and my dimension choice being stored and "
                                     "used to train the model. Don't tick this for confidential parts.", value=False)
-        send_btn = gr.Button("Send correction to improve the model", variant="primary")
+        with gr.Row():
+            update_btn = gr.Button("Update PDFs and ZIP", variant="secondary")
+            send_btn = gr.Button("Send correction to improve the model", variant="primary")
         status = gr.HTML()
+        dirty = gr.State(False)            # quick redraws not yet in the PDFs and ZIP
     gr.HTML(padding=False, value='<div class="s2d-footer">Dimensions are picked by a gradient-boosted model trained on reviewed '
             'real parts and synthetic parts. Always check a drawing before manufacturing.</div>')
     btn.click(run, [inp, units], [out_files, gallery, summary, out_state, editor, part_dd, cand_box, part_png, cand_note],
               concurrency_limit=2)
-    part_dd.change(pick_part, [out_state, part_dd], [cand_box, part_png, cand_note])
+    pdf_outs = [out_files, gallery, status, dirty]
+    part_dd.change(pick_part, [out_state, part_dd], [cand_box, part_png, cand_note]).then(
+        rebuild, [out_state, dirty], pdf_outs, show_progress="hidden")
     # user clicks only (.input, not .change): a rapid run of clicks draws just the latest choice
-    cand_box.input(redraw, [out_state, part_dd, cand_box], [part_png, status], trigger_mode="always_last",
-                   show_progress="minimal", concurrency_limit=2).success(
-        rebuild, [out_state, cand_box], [out_files, gallery, status], trigger_mode="always_last", show_progress="hidden")
-    send_btn.click(send, [out_state, part_dd, cand_box, consent], [status])
+    cand_box.input(redraw, [out_state, part_dd, cand_box], [part_png, status, dirty], trigger_mode="always_last",
+                   show_progress="minimal", concurrency_limit=2)
+    update_btn.click(rebuild, [out_state, dirty], pdf_outs)
+    send_btn.click(send, [out_state, part_dd, cand_box, consent], [status]).success(
+        rebuild, [out_state, dirty], [out_files, gallery, gr.State(), dirty], show_progress="hidden")
 
 if __name__ == "__main__":
     demo.queue(max_size=20).launch(theme=THEME, css=CSS, favicon_path=os.path.join(HERE, "assets", "favicon.png"))
