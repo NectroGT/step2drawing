@@ -162,4 +162,4 @@ def make_assembly_drawing(items, dxf_path, png_path=None, title="ASSEMBLY", unit
         import matplotlib.pyplot as plt
         kp = 406.4 / (X1 - X0)
         fig = sheet_figure(doc, k=kp, page=((X1 - X0) * kp, (Y1 - Y0) * kp), extents=(X0, Y0, X1, Y1))
-        fig.savefig(png_path, dpi=110, facecolor="white"); plt.close(fig)
+        fig.savefig(png_path, dpi=150, facecolor="white"); plt.close(fig)

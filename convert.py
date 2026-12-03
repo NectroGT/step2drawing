@@ -282,7 +282,7 @@ def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False, prev
     if turned_axis(solid) == "z" and not on_right:
         part["skip_views"] = ("right",)
     os.makedirs(folder, exist_ok=True)
-    dpi = 80 if preview else 110
+    dpi = 150                                         # sharp enough to read small values when zoomed in
     try:
         make_drawing(part, name, os.path.join(folder, "drawing.dxf"), os.path.join(folder, "drawing.png"), png_dpi=dpi)
     except Exception:                                # never lose a drawing to the rule-based extras

@@ -49,6 +49,7 @@ except Exception:                       # never let a speed-up break drawing
     pass
 
 DOCS = {}                               # dxf path -> document just written (saves re-reading it for the PDF)
+QUALITY = {}                            # part id -> clashes left on its last drawing (text on text, lines, edges)
 from ezdxf.enums import TextEntityAlignment
 from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
 from OCP.HLRAlgo import HLRAlgo_Projector
@@ -213,7 +214,7 @@ def drawing_scale(size, units):
     return 5 if mm < 20 else 2 if mm < 50 else 1
 
 
-def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None, _depth=0, png_dpi=110):
+def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None, _depth=0, png_dpi=150):
     part_in = part
     shift = _shift or {}
     shape = part["shape"].val() if hasattr(part["shape"], "val") else part["shape"]
@@ -363,8 +364,12 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             base = (c[0] + dm["r"] * math.cos(mid), c[1] + dm["r"] * math.sin(mid))
             val = f'{dm["value"]:.1f}'.rstrip("0").rstrip(".") + "°"
             txt = (dm.get("text") or "<>").replace("<>", val)
-            d = msp.add_angular_dim_3p(base=base, center=c, p1=pa, p2=pb, text=txt,
-                                       override=ds, dxfattribs={"layer": "DIM"})
+            if dm.get("loc"):                        # busy corner: the value outside, on a leader from the arc
+                d = msp.add_angular_dim_3p(base=base, center=c, p1=pa, p2=pb, text=txt, location=dm["loc"],
+                                           override=dict(ds, dimtmove=1), dxfattribs={"layer": "DIM"})
+            else:
+                d = msp.add_angular_dim_3p(base=base, center=c, p1=pa, p2=pb, text=txt,
+                                           override=ds, dxfattribs={"layer": "DIM"})
         elif dm.get("outside"):              # convex arc: text outside the part, leader onto the arc
             cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
             bx0, by0, bx1, by1 = x0 + off[v][0], y0 + off[v][1], x1 + off[v][0], y1 + off[v][1]
@@ -398,12 +403,33 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         k = dm["kind"]
         if k in ("h", "v"):
             w = tw(dm)
-            out = [dm] + [dict(dm, shift=f * w) for f in (0.9, -0.9, 1.8, -1.8)]
+            if k == "v":            # the value reads across a vertical line: slide it by its height, within the span
+                half = abs(dm["p2"][1] - dm["p1"][1]) / 2 - 2.1 * th     # clear of the arrowheads
+                steps = [f * th for f in (1.3, -1.3, 2.6, -2.6, 3.9, -3.9, 5.2, -5.2) if abs(f) * th <= half]
+                end = abs(dm["p2"][1] - dm["p1"][1]) / 2 + 1.8 * th          # or just past an arrow, outside
+                steps += [end, -end]
+            else:
+                out_ = abs(dm["p2"][0] - dm["p1"][0]) / 2 + w / 2 + 1.6 * th    # past an arrow, for a narrow span
+                steps = [0.9 * w, -0.9 * w, 1.8 * w, -1.8 * w, out_, -out_]
+            out = [dm] + [dict(dm, shift=s_) for s_ in steps]
             if dm.get("at") is None:
-                out += [dict(dm, tier=dm["tier"] + 1), dict(dm, tier=dm["tier"] + 1, shift=0.9 * w)]
+                out += [dict(dm, tier=dm["tier"] + 1)] + [dict(dm, tier=dm["tier"] + 1, shift=s_) for s_ in steps[:2]]
             return out
         if k == "ang":
-            return [dict(dm, r=dm["r"] * f) for f in (1.0, 0.7, 1.35, 1.7, 0.5)]
+            out = [dict(dm, r=dm["r"] * f) for f in (1.0, 0.7, 1.35, 1.7, 0.5, 2.2, 2.8, 0.35)]
+            # or the value outside the view, on a leader: away from the corner, past the view's edge
+            v = dm["view"]; c = T(v, dm["vertex"]); pa = T(v, dm["p_line"]); pb = T(v, dm["p_ref"])
+            ua = math.atan2(pa[1] - c[1], pa[0] - c[0]); ub = math.atan2(pb[1] - c[1], pb[0] - c[0])
+            bis = math.atan2(math.sin(ua) + math.sin(ub), math.cos(ua) + math.cos(ub))
+            X0, Y0 = bb[v][0] + off[v][0], bb[v][1] + off[v][1]; X1, Y1 = bb[v][2] + off[v][0], bb[v][3] + off[v][1]
+            for gap_ in (2.5, 5.0):
+                for da in (0, 25, -25, 50, -50, 75, -75, 100, -100):
+                    a_ = bis + math.pi + math.radians(da); ux, uy = math.cos(a_), math.sin(a_)
+                    tx = ((X1 if ux > 0 else X0) - c[0]) / ux if abs(ux) > 1e-6 else 1e9
+                    ty = ((Y1 if uy > 0 else Y0) - c[1]) / uy if abs(uy) > 1e-6 else 1e9
+                    t = max(min(tx, ty), 0) + gap_ * th
+                    out.append(dict(dm, loc=(c[0] + t * ux, c[1] + t * uy)))
+            return out
         if k == "dia" and len((dm.get("text") or "<>").replace("Ø<>", "<>")) > 8:
             x0_, _, x1_, _ = bb[dm["view"]]               # nearer side of the view first: shorter leader
             dirs = ("left", "right") if dm["c"][0] < (x0_ + x1_) / 2 else ("right", "left")
@@ -571,55 +597,165 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         _cols[v] = out
         return out
 
-    placed, txt_boxes, dim_segs, by_view = [], [], [], {}
+    by_view = {}
     # fixed-position dimensions first (their extension lines cannot move), movable callouts last
     order = {"h": 0, "v": 0, "ang": 1, "rad": 2, "dia": 2}
     view_boxes = [(bb[gv][0] + off[gv][0], bb[gv][1] + off[gv][1], bb[gv][2] + off[gv][0], bb[gv][3] + off[gv][1])
                   for gv in views]
-    for dm in sorted(part["dims"], key=lambda d: order.get(d["kind"], 3)):
+
+    def is_free(dm):                                     # text that is meant to sit outside the views
+        return dm.get("outside") or (dm["kind"] == "dia" and len((dm.get("text") or "<>").replace("Ø<>", "<>")) > 8)
+
+    def score_of(dm, cand, boxes, segs, others, tally=None, arrows=()):
+        """How badly a dimension clashes with the part and with the other dimensions already drawn."""
+        o_boxes = [q for it in others for q in it["boxes"]]
+        o_segs = [s for it in others for s in it["segs"]]
+        o_lead = [s for it in others if it["dm"]["kind"] in ("dia", "rad") or it["cand"].get("loc") for s in it["segs"]]
+        o_arrows = [q for it in others for q in it.get("arrows", ())] + list(arrows)
+        t = tally if tally is not None else {}
+        score = 0.0
+        for bx in boxes:
+            n = sum(1 for q in o_boxes if ovl(bx, q) > 0)
+            score += sum(100.0 * (1 + ovl(bx, q)) for q in o_boxes if ovl(bx, q) > 0)
+            m = sum(1 for a, b in o_segs if seg_hits_box(a, b, bx))   # another dimension's line through this text
+            g = geo_hits(bx)                                           # a part edge through this text
+            score += 6.0 * m + 4.0 * g
+            t["text_on_text"] = t.get("text_on_text", 0) + n
+            t["line_through_text"] = t.get("line_through_text", 0) + m
+            t["edge_through_text"] = t.get("edge_through_text", 0) + g
+            k = sum(1 for q in o_arrows if ovl(bx, q) > 0)              # an arrowhead touching this text
+            score += 6.0 * k
+            t["arrow_on_text"] = t.get("arrow_on_text", 0) + k
+            if is_free(dm):
+                score += sum(20.0 for q in view_boxes if ovl(bx, q) > 0)
+        for a, b in segs:                                # this dimension's lines through the other text
+            m = sum(1 for q in o_boxes if seg_hits_box(a, b, q))
+            score += 6.0 * m
+            t["line_through_text"] = t.get("line_through_text", 0) + m
+        for q in arrows:                                 # this dimension's arrowheads on the other text
+            k = sum(1 for bx in o_boxes if ovl(bx, q) > 0)
+            score += 6.0 * k
+            t["arrow_on_text"] = t.get("arrow_on_text", 0) + k
+        if dm["kind"] == "rad":                          # the arrow must land on the drawn arc
+            tip = T(cand["view"], (cand["c"][0] + cand["r"] * math.cos(math.radians(cand["angle"])),
+                                   cand["c"][1] + cand["r"] * math.sin(math.radians(cand["angle"]))))
+            if not on_geo(tip, 0.3 * th):
+                score += 500.0
+        if dm["kind"] in ("dia", "rad") or cand.get("loc"):   # leaders: no crossing other leaders, short across the part
+            for a, b in segs:
+                k = sum(1 for c_, e_ in o_segs if seg_cross(a, b, c_, e_))
+                kl = sum(1 for c_, e_ in o_lead if seg_cross(a, b, c_, e_))   # leader over leader reads worst
+                score += 4.0 * k + 8.0 * kl + 0.5 * geo_cross(a, b)
+                t["leaders_crossing"] = t.get("leaders_crossing", 0) + kl
+        return score
+
+    def clip(a, b, bx):
+        """Part of segment a-b inside box bx as (t0, t1), or None (Liang-Barsky)."""
+        t0, t1 = 0.0, 1.0
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        for p_, q_ in ((-dx, a[0] - bx[0]), (dx, bx[2] - a[0]), (-dy, a[1] - bx[1]), (dy, bx[3] - a[1])):
+            if abs(p_) < 1e-12:
+                if q_ < 0:
+                    return None
+                continue
+            r_ = q_ / p_
+            if p_ < 0:
+                t0 = max(t0, r_)
+            else:
+                t1 = min(t1, r_)
+            if t0 > t1:
+                return None
+        return t0, t1
+
+    def open_text(d, boxes):
+        """A dimension's own lines stop short of its value (ezdxf leaves no gap once the value is moved)."""
+        blk = doc.blocks.get(d.dimension.dxf.geometry)
+        for e in [e for e in blk if e.dxftype() == "LINE"]:
+            a, b = (e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y)
+            pieces = [(0.0, 1.0)]
+            for bx in boxes:
+                c_ = clip(a, b, bx)
+                if c_ is None or c_[1] - c_[0] < 1e-9:
+                    continue
+                pieces = [q for p0, p1 in pieces for q in ((p0, min(p1, c_[0])), (max(p0, c_[1]), p1)) if q[1] - q[0] > 1e-6]
+            if pieces == [(0.0, 1.0)]:
+                continue
+            at = lambda t: (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+            attrs = e.dxfattribs(drop={"handle", "owner", "start", "end"})
+            for p0, p1 in pieces:
+                if math.dist(at(p0), at(p1)) > 0.3 * th:            # drop slivers left beside the value
+                    blk.add_line(at(p0), at(p1), dxfattribs=attrs)
+            blk.delete_entity(e)
+
+    def arrows_of(d):
+        """Where a dimension's arrowheads sit, as small boxes around their tips."""
+        h_ = 0.55 * th
+        return [(e.dxf.insert.x - h_, e.dxf.insert.y - h_, e.dxf.insert.x + h_, e.dxf.insert.y + h_)
+                for e in doc.blocks.get(d.dimension.dxf.geometry) if e.dxftype() == "INSERT"]
+
+    def place(dm, others):
+        """Try the dimension's positions against what is drawn already; keep the one that clashes least."""
         best = None
-        free_text = dm.get("outside") or (dm["kind"] == "dia" and len((dm.get("text") or "<>").replace("Ø<>", "<>")) > 8)
         for cand in variants(dm):
             d = build(cand); d.render()
             for e in doc.blocks.get(d.dimension.dxf.geometry):     # every value reads horizontally
                 if e.dxftype() in ("MTEXT", "TEXT") and abs(e.dxf.get("rotation", 0) or 0) > 1e-6:
                     e.dxf.rotation = 0
             boxes, segs = parts_of(d)
-            score = 0.0
-            for bx in boxes:
-                score += sum(100.0 * (1 + ovl(bx, q)) for q in txt_boxes if ovl(bx, q) > 0)
-                score += sum(3.0 for a, b in dim_segs if seg_hits_box(a, b, bx))
-                score += float(geo_hits(bx))
-                if free_text:                            # text that is meant to sit outside the views
-                    score += sum(20.0 for q in view_boxes if ovl(bx, q) > 0)
-            for a, b in segs:                            # this dimension's lines through earlier text
-                score += sum(3.0 for q in txt_boxes if seg_hits_box(a, b, q))
-            if dm["kind"] == "rad":                      # the arrow must land on the drawn arc
-                tip = T(cand["view"], (cand["c"][0] + cand["r"] * math.cos(math.radians(cand["angle"])),
-                                       cand["c"][1] + cand["r"] * math.sin(math.radians(cand["angle"]))))
-                if not on_geo(tip, 0.3 * th):
-                    score += 500.0
-            if dm["kind"] in ("dia", "rad"):             # leaders: no crossing other leaders, short across the part
-                for a, b in segs:
-                    score += 4.0 * sum(1 for c_, e_ in dim_segs if seg_cross(a, b, c_, e_))
-                    score += 0.5 * geo_cross(a, b)
+            if dm["kind"] in ("h", "v") and cand.get("shift"):   # leader shelves under callouts stay
+                open_text(d, boxes)
+                boxes, segs = parts_of(d)
+            arrows = arrows_of(d)
+            score = score_of(dm, cand, boxes, segs, others, arrows=arrows)
             if _DEBUG:
                 print("  ", cand["name"], {k: cand.get(k) for k in ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push") if cand.get(k) is not None}, round(score, 1))
-            if best is None or score < best[0]:
+            if best is None or score < best["score"]:
                 if best is not None:
-                    _drop(best[1])
-                best = (score, d, boxes, segs, cand)
+                    _drop(best["d"])
+                best = dict(score=score, d=d, boxes=boxes, segs=segs, cand=cand, dm=dm, arrows=arrows)
             else:
                 _drop(d)
             if score == 0:
                 break
-        _, d, boxes, segs, cand = best
-        txt_boxes += boxes; dim_segs += segs
-        placed.append(cand)
+        return best
+
+    items = []
+    for dm in sorted(part["dims"], key=lambda d: order.get(d["kind"], 3)):
+        it = place(dm, items)
+        items.append(it)
+        boxes, segs = it["boxes"], it["segs"]
+        pts_ = [(b_[0], b_[1]) for b_ in boxes] + [(b_[2], b_[3]) for b_ in boxes] + [p_ for s_ in segs for p_ in s_]
+        if pts_:                                         # what this dimension covers (callout columns go beyond it)
+            by_view.setdefault(it["cand"]["view"], []).append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_),
+                                                               max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
+
+    # a dimension placed early cannot see the lines of those placed after it (a far tier's extension line through
+    # a near tier's value): place each one that still clashes again, now against all the others
+    for _ in range(3):
+        changed = False
+        for i, it in enumerate(items):
+            others = items[:i] + items[i + 1:]
+            now = score_of(it["dm"], it["cand"], it["boxes"], it["segs"], others, arrows=it["arrows"])
+            if now <= 0:
+                continue
+            new = place(it["dm"], others)
+            if new["score"] < now - 1e-9:
+                _drop(it["d"]); items[i] = new; changed = True
+            else:
+                _drop(new["d"])
+        if not changed:
+            break
+
+    placed, by_view = [it["cand"] for it in items], {}
+    tally = {}
+    for i, it in enumerate(items):
+        score_of(it["dm"], it["cand"], it["boxes"], it["segs"], items[:i], tally, arrows=it["arrows"])   # each clash once
+        boxes, segs = it["boxes"], it["segs"]
         pts_ = [(b_[0], b_[1]) for b_ in boxes] + [(b_[2], b_[3]) for b_ in boxes] + [p_ for s_ in segs for p_ in s_]
         if pts_:                                         # what this dimension covers (text as actually drawn)
-            by_view.setdefault(cand["view"], []).append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_),
-                                                         max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
+            by_view.setdefault(it["cand"]["view"], []).append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_),
+                                                               max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
+    QUALITY[part_id] = tally
 
     # keep every view's dimensions clear of the other views: grow the gaps and lay the sheet out again
     g_ = 1.5 * th
@@ -689,7 +825,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     lines = lambda sc: [f"PART: {part_id}   FAMILY: {part['family'].upper()}",
                         f"UNITS: {units.upper()}   SCALE: {sc}   THIRD ANGLE PROJECTION",
                         "UNLESS NOTED: TOL ±0.1   MATERIAL: AL 6061-T6"]
-    tbw = max(42 * th, max(len(t) for t in lines("1:100")) * 0.62 * th + 2 * th)   # wide enough for its text
+    tbw = max(42 * th, max(len(t) for t in lines("1:100")) * 0.72 * th + 2 * th)   # wide enough for its text
     X0 = min(X0, X1 - tbw - 2 * th)          # keep the title block inside the border
     # the scale the sheet is printed at on A3, stated in the title block and kept in the DXF for the PDF plot
     PS, k_paper = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th)

@@ -105,7 +105,7 @@ def _outputs(out, r, render_assembly=False):
     if os.path.exists(os.path.join(out, "assembly.dxf")):
         try:
             if render_assembly or not os.path.exists(asm_png):
-                render(os.path.join(out, "assembly.dxf"), png_path=asm_png, sheet=None, dpi=110)
+                render(os.path.join(out, "assembly.dxf"), png_path=asm_png, sheet=None, dpi=150)
             previews.append((asm_png, "Assembly"))
         except Exception:
             pass
