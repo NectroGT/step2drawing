@@ -5,9 +5,10 @@ python augment_real.py LABELS.json REAL_PARTS_DIR OUT_DIR N_TOTAL [--workers K] 
 
 Writes OUT_DIR/parts/<id>/model.step + labels.json, OUT_DIR/manifest.jsonl, OUT_DIR/table.csv
 """
-import argparse, itertools, json, os, random, sys, csv
+import argparse, hashlib, itertools, json, os, pickle, random, sys, csv
 from multiprocessing import Pool
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # repo root, for s2d
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)   # repo root, for s2d
 
 AX = "xyz"
 SCALES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
@@ -73,29 +74,51 @@ def map_labels(C_new, keep, perm, signs, s, ext_orig):
 
 
 def work(job):
-    import cadquery as cq
-    from s2d.features import extract, candidates, feature_rows
-    pid, oi, s, src_step, keep, out_dir, write_step = job
+    pid, oi, s, src_step, keep, out_dir, write_step, cache = job
     perm, signs = orientations()[oi]
     vid = f"{pid}__o{oi:02d}_s{str(s).replace('.', 'p')}"
     try:
-        orig = cq.importers.importStep(src_step)
-        F0 = extract(orig)
-        shp = transform(orig, perm, signs, s)
-        F = extract(cq.Workplane().add(shp)); C = candidates(F); rows = feature_rows(F, C)
-        labs = map_labels(C, keep, perm, signs, s, F0["ext"])
+        hit = None
+        if cache and not write_step:
+            cf = f"{cache}_o{oi:02d}_s{s}.pkl"
+            if os.path.exists(cf):
+                hit = pickle.load(open(cf, "rb"))
+        if hit:
+            rows, C, ext = hit
+        else:
+            import cadquery as cq
+            from s2d.features import extract, candidates, feature_rows
+            orig = cq.importers.importStep(src_step)
+            ext = extract(orig)["ext"]
+            shp = transform(orig, perm, signs, s)
+            F = extract(cq.Workplane().add(shp)); C = candidates(F); rows = feature_rows(F, C)
+            C = [dict(key=c["key"], srcs=c["srcs"]) for c in C]     # all the labelling below needs
+            if write_step:
+                d = os.path.join(out_dir, "parts", vid); os.makedirs(d, exist_ok=True)
+                cq.exporters.export(cq.Workplane().add(shp), os.path.join(d, "model.step"))
+            elif cache:
+                os.makedirs(os.path.dirname(cf), exist_ok=True)
+                pickle.dump((rows, C, ext), open(cf + ".tmp", "wb")); os.replace(cf + ".tmp", cf)
+        labs = map_labels(C, keep, perm, signs, s, ext)
         d = os.path.join(out_dir, "parts", vid); os.makedirs(d, exist_ok=True)
-        if write_step:
-            cq.exporters.export(cq.Workplane().add(shp), os.path.join(d, "model.step"))
         lab = dict(id=vid, source_part=pid, orientation=dict(index=oi, perm=[AX[p] for p in perm], signs=list(signs)),
                    scale=s, n_keep_original=len(keep), keep=[c["key"] for c, l in zip(C, labs) if l],
                    n_candidates=len(C))
         json.dump(lab, open(os.path.join(d, "labels.json"), "w"))
-        for r, c, l in zip(rows, C, labs):
-            r.update(part=vid, family=pid, key=json.dumps(c["key"]), label=l)
+        rows = [dict(r, part=vid, family=pid, key=json.dumps(c["key"]), label=l) for r, c, l in zip(rows, C, labs)]
         return "ok", vid, rows, sum(labs), len(keep), len(C)
     except Exception as e:
         return "fail", vid, f"{type(e).__name__}: {e}"[:200], 0, len(keep), 0
+
+
+def cache_prefix(cache_dir, step):
+    """Features of a variant depend only on the part's geometry, the transform and the feature code."""
+    if not cache_dir:
+        return None
+    h = hashlib.sha1(open(step, "rb").read())
+    for f in (os.path.join(ROOT, "s2d", "features.py"), os.path.join(ROOT, "s2d", "inclined.py"), __file__):
+        h.update(open(f, "rb").read())
+    return os.path.join(cache_dir, h.hexdigest()[:20])
 
 
 def main():
@@ -103,17 +126,18 @@ def main():
     ap.add_argument("labels"); ap.add_argument("real_dir"); ap.add_argument("out"); ap.add_argument("n", type=int)
     ap.add_argument("--workers", type=int, default=os.cpu_count()); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-step", action="store_true")
+    ap.add_argument("--cache", help="keep each variant's features here and reuse them in later runs")
     a = ap.parse_args()
     L = {k: v for k, v in json.load(open(a.labels)).items() if not k.startswith("_")}
     parts = sorted(L)
-    rng = random.Random(a.seed)
     combos = [(oi, s) for oi in range(48) for s in SCALES]
     per = [a.n // len(parts) + (1 if i < a.n % len(parts) else 0) for i in range(len(parts))]
     jobs = []
     for pid, n in zip(parts, per):
+        rng = random.Random(f"{a.seed}:{pid}")       # a part's variants don't depend on the other parts (cacheable)
         pick = [(0, 1.0)] + rng.sample([c for c in combos if c != (0, 1.0)], n - 1)
-        jobs += [(pid, oi, s, os.path.join(a.real_dir, pid, "model.step"), [tuple(k) for k in L[pid]["keep"]], a.out,
-                  not a.no_step) for oi, s in pick]
+        step = os.path.join(a.real_dir, pid, "model.step"); cache = cache_prefix(a.cache, step)
+        jobs += [(pid, oi, s, step, [tuple(k) for k in L[pid]["keep"]], a.out, not a.no_step, cache) for oi, s in pick]
     os.makedirs(a.out, exist_ok=True)
     rows, man, fails, rec = [], [], [], []
     with Pool(a.workers) as p:

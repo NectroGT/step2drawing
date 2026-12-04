@@ -59,6 +59,8 @@ def main():
     ap.add_argument("--w-new", type=float, default=0.5, help="weight of the corrections model in the blend")
     ap.add_argument("--no-new-features", action="store_true", help="train only on the shipped model's features")
     ap.add_argument("--threshold", type=float, help="selection threshold of the saved model (default: keep)")
+    ap.add_argument("--workers", type=int, help="parallel processes for the variants (default: one per CPU; "
+                    "fewer if memory is short)")
     a = ap.parse_args()
 
     ids = list_corrections(a.feedback)
@@ -72,7 +74,8 @@ def main():
     aug = os.path.join(a.work, "aug")
     shutil.rmtree(aug, ignore_errors=True)
     run(os.path.join(ROOT, "training", "augment_real.py"), labels, a.feedback, aug,
-        str(min(384, a.per_part) * len(ids)), "--no-step")
+        str(min(384, a.per_part) * len(ids)), "--no-step", "--cache", os.path.join(a.work, "cache"),
+        *(["--workers", str(a.workers)] if a.workers else []))
     run(os.path.join(ROOT, "training", "relabel_real.py"), labels, a.feedback, aug)
     tables = [os.path.join(aug, "table.csv")] + a.extra_table
 
