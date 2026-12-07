@@ -1,5 +1,5 @@
 """Turn a part (shape + dimension specs) into a dimensioned third-angle drawing (DXF + PNG)."""
-import math, os
+import json, math, os
 _DEBUG = bool(os.environ.get('S2D_DEBUG'))
 import cadquery as cq
 import ezdxf
@@ -214,11 +214,14 @@ def drawing_scale(size, units):
     return 5 if mm < 20 else 2 if mm < 50 else 1
 
 
-def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None, _depth=0, png_dpi=150):
+def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None, _depth=0, png_dpi=150, _cache=None):
     part_in = part
     shift = _shift or {}
+    # what a re-spaced pass can reuse: the projected views, and each dimension position's rendered geometry
+    cache = _cache if _cache is not None else {}
     shape = part["shape"].val() if hasattr(part["shape"], "val") else part["shape"]
-    size = max(shape.BoundingBox().xlen, shape.BoundingBox().ylen, shape.BoundingBox().zlen)
+    bb0 = shape.BoundingBox()
+    size = max(bb0.xlen, bb0.ylen, bb0.zlen)
     SCL = part.get("scale") or drawing_scale(size, part.get("units", "mm"))
     shape0 = shape
     if SCL != 1:
@@ -235,9 +238,12 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     vt = max((d.get("tier", 1) for d in vdims if d.get("at") is None), default=0)
     gapx = gap + vt * (spv - sp)
 
-    proj = _projected(shape0)
-    if SCL != 1:
-        proj = {v: ([_scale_geom(g, SCL) for g in vg], [_scale_geom(g, SCL) for g in hg]) for v, (vg, hg) in proj.items()}
+    proj = cache.get("proj")
+    if proj is None:
+        proj = _projected(shape0)
+        if SCL != 1:
+            proj = {v: ([_scale_geom(g, SCL) for g in vg], [_scale_geom(g, SCL) for g in hg]) for v, (vg, hg) in proj.items()}
+        cache["proj"] = proj
     # views left out (a turned part's side view repeats its front view)
     views = [v for v in VIEWS if v not in part.get("skip_views", ())]
     bb = {v: bbox2d(proj[v][0] + proj[v][1]) for v in views}
@@ -448,7 +454,11 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     def on_geo(p, tol):                                 # is sheet point p on a drawn part edge?
         if not len(_AA):
             return True
-        d_ = _AB - _AA; w = np.array(p, float) - _AA
+        m = (_ALO[:, 0] <= p[0] + tol) & (_AHI[:, 0] >= p[0] - tol) & (_ALO[:, 1] <= p[1] + tol) & (_AHI[:, 1] >= p[1] - tol)
+        if not m.any():
+            return False
+        A_, B_ = _AA[m], _AB[m]
+        d_ = B_ - A_; w = np.array(p, float) - A_
         t_ = np.clip((w * d_).sum(1) / np.maximum((d_ * d_).sum(1), 1e-12), 0, 1)
         return bool((np.hypot(*(w - t_[:, None] * d_).T) < tol).any())
 
@@ -531,6 +541,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     _GA, _GB = _arr(geo, 0), _arr(geo, 1)
     _all = geo + _segs(1)                               # visible + hidden: where a radius arrow may land
     _AA, _AB = _arr(_all, 0), _arr(_all, 1)
+    _ALO, _AHI = np.minimum(_AA, _AB), np.maximum(_AA, _AB)
     _GLO, _GHI = np.minimum(_GA, _GB), np.maximum(_GA, _GB)
     _TS = np.array([0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0])
 
@@ -606,12 +617,15 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     def is_free(dm):                                     # text that is meant to sit outside the views
         return dm.get("outside") or (dm["kind"] == "dia" and len((dm.get("text") or "<>").replace("Ø<>", "<>")) > 8)
 
-    def score_of(dm, cand, boxes, segs, others, tally=None, arrows=()):
+    def gather(others):
+        return ([q for it in others for q in it["boxes"]], [s for it in others for s in it["segs"]],
+                [s for it in others if it["dm"]["kind"] in ("dia", "rad") or it["cand"].get("loc") for s in it["segs"]],
+                [q for it in others for q in it.get("arrows", ())])
+
+    def score_of(dm, cand, boxes, segs, others, tally=None, arrows=(), ctx=None):
         """How badly a dimension clashes with the part and with the other dimensions already drawn."""
-        o_boxes = [q for it in others for q in it["boxes"]]
-        o_segs = [s for it in others for s in it["segs"]]
-        o_lead = [s for it in others if it["dm"]["kind"] in ("dia", "rad") or it["cand"].get("loc") for s in it["segs"]]
-        o_arrows = [q for it in others for q in it.get("arrows", ())] + list(arrows)
+        o_boxes, o_segs, o_lead, o_arr = ctx or gather(others)
+        o_arrows = o_arr + list(arrows)
         t = tally if tally is not None else {}
         score = 0.0
         for bx in boxes:
@@ -693,27 +707,61 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         return [(e.dxf.insert.x - h_, e.dxf.insert.y - h_, e.dxf.insert.x + h_, e.dxf.insert.y + h_)
                 for e in doc.blocks.get(d.dimension.dxf.geometry) if e.dxftype() == "INSERT"]
 
+    def render(cand):
+        d = build(cand); d.render()
+        for e in doc.blocks.get(d.dimension.dxf.geometry):     # every value reads horizontally
+            if e.dxftype() in ("MTEXT", "TEXT") and abs(e.dxf.get("rotation", 0) or 0) > 1e-6:
+                e.dxf.rotation = 0
+        boxes, segs = parts_of(d)
+        if cand["kind"] in ("h", "v") and cand.get("shift"):   # leader shelves under callouts stay
+            open_text(d, boxes)
+            boxes, segs = parts_of(d)
+        return d, boxes, segs, arrows_of(d)
+
+    # A position's geometry depends only on the position and its view's offset (a re-spaced pass moves views):
+    # stored with the offset it was drawn at, and moved with the view if that has changed since.
+    geo_cache = cache.setdefault("geo", {})
+
+    def gkey(cand):
+        return json.dumps(cand, sort_keys=True, default=str)
+
+    def moved(g, o):
+        o0, boxes, segs, arrows = g
+        dx, dy = o[0] - o0[0], o[1] - o0[1]
+        if dx == 0 and dy == 0:
+            return boxes, segs, arrows
+        mb = lambda q: (q[0] + dx, q[1] + dy, q[2] + dx, q[3] + dy)
+        return ([mb(q) for q in boxes], [((a[0] + dx, a[1] + dy), (b[0] + dx, b[1] + dy)) for a, b in segs],
+                [mb(q) for q in arrows])
+
+    def materialize(it):
+        """Draw the chosen position for real (positions are scored from cached geometry)."""
+        if it["d"] is None:
+            it["d"], it["boxes"], it["segs"], it["arrows"] = render(it["cand"])
+        return it
+
     def place(dm, others):
         """Try the dimension's positions against what is drawn already; keep the one that clashes least."""
         best = None
+        ctx = gather(others)
         for cand in variants(dm):
-            d = build(cand); d.render()
-            for e in doc.blocks.get(d.dimension.dxf.geometry):     # every value reads horizontally
-                if e.dxftype() in ("MTEXT", "TEXT") and abs(e.dxf.get("rotation", 0) or 0) > 1e-6:
-                    e.dxf.rotation = 0
-            boxes, segs = parts_of(d)
-            if dm["kind"] in ("h", "v") and cand.get("shift"):   # leader shelves under callouts stay
-                open_text(d, boxes)
-                boxes, segs = parts_of(d)
-            arrows = arrows_of(d)
-            score = score_of(dm, cand, boxes, segs, others, arrows=arrows)
+            o = off[cand["view"]]
+            k = gkey(cand) + (repr(o) if cand.get("loc") else "")     # a set location is in sheet coordinates
+            g = geo_cache.get(k)
+            if g is None:
+                d, boxes, segs, arrows = render(cand)
+                geo_cache[k] = (o, boxes, segs, arrows)
+            else:
+                d = None
+                boxes, segs, arrows = moved(g, o)
+            score = score_of(dm, cand, boxes, segs, others, arrows=arrows, ctx=ctx)
             if _DEBUG:
                 print("  ", cand["name"], {k: cand.get(k) for k in ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push") if cand.get(k) is not None}, round(score, 1))
             if best is None or score < best["score"]:
-                if best is not None:
+                if best is not None and best["d"] is not None:
                     _drop(best["d"])
                 best = dict(score=score, d=d, boxes=boxes, segs=segs, cand=cand, dm=dm, arrows=arrows)
-            else:
+            elif d is not None:
                 _drop(d)
             if score == 0:
                 break
@@ -721,7 +769,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
     items = []
     for dm in sorted(part["dims"], key=lambda d: order.get(d["kind"], 3)):
-        it = place(dm, items)
+        it = materialize(place(dm, items))
         items.append(it)
         boxes, segs = it["boxes"], it["segs"]
         pts_ = [(b_[0], b_[1]) for b_ in boxes] + [(b_[2], b_[3]) for b_ in boxes] + [p_ for s_ in segs for p_ in s_]
@@ -740,8 +788,8 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 continue
             new = place(it["dm"], others)
             if new["score"] < now - 1e-9:
-                _drop(it["d"]); items[i] = new; changed = True
-            else:
+                _drop(it["d"]); items[i] = materialize(new); changed = True
+            elif new["d"] is not None:
                 _drop(new["d"])
         if not changed:
             break
@@ -791,7 +839,8 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             if v_ in need:
                 ox, oy = tot.get("iso", (0.0, 0.0))
                 tot["iso"] = (ox + max(need[v_][0], 0.0), oy + max(need[v_][1], 0.0))
-        return make_drawing(part_in, part_id, dxf_path, png_path, frame, _shift=tot, _depth=_depth + 1, png_dpi=png_dpi)
+        return make_drawing(part_in, part_id, dxf_path, png_path, frame, _shift=tot, _depth=_depth + 1, png_dpi=png_dpi,
+                            _cache=cache)
 
     # view names, centred under each view and its dimensions
     for gv in views:
