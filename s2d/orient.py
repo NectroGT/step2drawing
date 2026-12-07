@@ -157,6 +157,40 @@ def _square_share(solid):
     return sq / tot if tot else 0.0
 
 
+def _square_in_plane(solid, d1):
+    """A part whose main faces are already square can still be turned about them: a plate lying flat but at
+    33 deg in plan. Its walls (faces standing at right angles to the main faces) then mostly share one off-square
+    angle. Turn it about the main axis when that angle carries more wall area than the square walls do; walls at
+    many angles (a hexagon, an octagon) or mostly square walls with a few slanted ones are left as they are."""
+    k = max(range(3), key=lambda i: abs(d1[i]))
+    i, j = (k + 1) % 3, (k + 2) % 3          # right-handed: turning about +k takes i towards j
+    bins, curved = [], 0.0                    # [angle folded into [-45, 45), wall area]; curved wall area
+    for f in solid.Faces():
+        if f.geomType() == "CYLINDER":        # a curved wall has no angle, but counts against a slanted one
+            d = BRepAdaptor_Surface(f.wrapped).Cylinder().Axis().Direction()
+            if abs((d.X(), d.Y(), d.Z())[k]) > 1 - 1e-4:
+                curved += f.Area()
+        if f.geomType() != "PLANE":
+            continue
+        n = f.normalAt(f.Center()); v = (n.x, n.y, n.z)
+        if abs(v[k]) > 1e-4:
+            continue
+        a = (math.degrees(math.atan2(v[j], v[i])) + 45.0) % 90.0 - 45.0
+        for b in bins:
+            if abs(b[0] - a) < 0.5 or abs(abs(b[0] - a) - 90.0) < 0.5:
+                b[1] += f.Area(); break
+        else:
+            bins.append([a, f.Area()])
+    if not bins:
+        return solid, 0.0
+    square = sum(w for a, w in bins if abs(a) < 0.5)
+    a, w = max(bins, key=lambda b: b[1])
+    if abs(a) < MIN_TILT or w <= square or w <= 0.5 * (sum(b[1] for b in bins) + curved):
+        return solid, 0.0
+    c = solid.Center()
+    return solid.rotate(c, c + cq.Vector(*(float(m == k) for m in range(3))), -a), abs(a)
+
+
 def square_up(solid):
     """A part placed at an odd angle (say tilted 33 deg in its assembly) is turned so its largest flat faces
     are square to x, y and z, keeping it as close to how it was placed as possible. (solid, angle turned)."""
@@ -165,8 +199,8 @@ def square_up(solid):
         return solid, 0.0
     d1 = dirs[0][0]
     perp = [v for v, _ in dirs[1:] if abs(sum(a * b for a, b in zip(d1, v))) < 1e-4]
-    if _axis(d1) and (not perp or any(_axis(v) for v in perp)):
-        return solid, 0.0          # already square (slanted walls on a square part are features, not tilt)
+    if _axis(d1):
+        return _square_in_plane(solid, d1)     # main faces square: maybe turned about them (a plate at 33 deg)
     d2 = perp[0] if perp else None
     if d2 is None and dirs[0][1] < 0.5 * sum(a for _, a in dirs):
         return solid, 0.0          # no two faces at right angles (a wedge, a tetrahedron): no "straight" to go to
