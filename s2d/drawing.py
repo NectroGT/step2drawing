@@ -1,5 +1,5 @@
 """Turn a part (shape + dimension specs) into a dimensioned third-angle drawing (DXF + PNG)."""
-import json, math, os
+import json, math, os, time
 _DEBUG = bool(os.environ.get('S2D_DEBUG'))
 import cadquery as cq
 import ezdxf
@@ -91,9 +91,31 @@ def project_fast(shape, view):
     return vis, hid
 
 
+def _stacked_rings(shape, n=40):
+    """True if at least n cylinder faces share one axis: a thread modelled as rings. Exact hidden-line removal
+    takes minutes on these (every ring hides behind every other); the mesh method takes seconds."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    axes = {}
+    for f in shape.Faces():
+        if f.geomType() != "CYLINDER":
+            continue
+        ax = BRepAdaptor_Surface(f.wrapped).Cylinder().Axis()
+        d, p = ax.Direction(), ax.Location()
+        d = (d.X(), d.Y(), d.Z())
+        if max(d, key=abs) < 0:
+            d = tuple(-c for c in d)
+        t = p.X() * d[0] + p.Y() * d[1] + p.Z() * d[2]             # the axis line's point nearest the origin
+        q = (p.X() - t * d[0], p.Y() - t * d[1], p.Z() - t * d[2])
+        k = tuple(round(c, 3) for c in d) + tuple(round(c, 2) for c in q)
+        axes[k] = axes.get(k, 0) + 1
+        if axes[k] >= n:
+            return True
+    return False
+
+
 def project(shape, view, fast=None):
     if fast is None:
-        fast = len(shape.Faces()) > 1500
+        fast = len(shape.Faces()) > 1500 or _stacked_rings(shape)
     if fast:
         return project_fast(shape, view)
     d, x = VIEWS[view]
@@ -123,7 +145,40 @@ def edge_geom(e):
     return ("poly", [(p.X(), p.Y()) for p in pts])
 
 
+def _chain(geoms):
+    """Join short lines meeting end to end into polylines. The mesh method returns a hidden curve as many tiny
+    lines, each shorter than one dash, so drawn one by one a hidden line looks solid."""
+    rk = lambda p: (round(p[0], 6), round(p[1], 6))
+    lines = [g for g in geoms if g[0] == "line"]
+    out = [g for g in geoms if g[0] != "line"]
+    ends = {}
+    for i, g in enumerate(lines):
+        for p in (g[1], g[2]):
+            ends.setdefault(rk(p), []).append(i)
+    used = [False] * len(lines)
+
+    def walk(pts, i):                         # extend pts from its last point while exactly two lines meet there
+        while True:
+            nxt = [j for j in ends[rk(pts[-1])] if not used[j]]
+            if len(ends[rk(pts[-1])]) != 2 or not nxt:
+                return
+            j = nxt[0]; used[j] = True
+            a, b = lines[j][1], lines[j][2]
+            pts.append(b if rk(a) == rk(pts[-1]) else a)
+
+    for i, g in enumerate(lines):
+        if used[i]:
+            continue
+        used[i] = True
+        pts = [g[1], g[2]]
+        walk(pts, i)
+        pts.reverse(); walk(pts, i)
+        out.append(("line", pts[0], pts[1]) if len(pts) == 2 else ("poly", pts))
+    return out
+
+
 _PROJ = {}
+SLOW_VIEW_SEC = 4.0     # an exact view slower than this: draw the part's other views the fast way
 
 
 def _projected(shape):
@@ -133,8 +188,11 @@ def _projected(shape):
     if hit and hit[0] is shape:
         return hit[1]
     proj = {}
+    fast = len(shape.Faces()) > 1500 or _stacked_rings(shape)
     for v in VIEWS:
-        vis, hid = project(shape, v)
+        t0 = time.time()
+        vis, hid = project(shape, v, fast=fast)
+        slow = not fast and time.time() - t0 > SLOW_VIEW_SEC
         vg, seen = [], set()
         for g in map(edge_geom, vis):
             gk = gkey(g)
@@ -145,7 +203,9 @@ def _projected(shape):
             gk = gkey(g)
             if gk not in seen:
                 seen.add(gk); hg.append(g)
-        proj[v] = (vg, hg)
+        proj[v] = (vg, _chain(hg) if fast else hg)
+        if slow:            # shapes no rule predicts (e.g. a true helix thread): the mesh method for the rest
+            fast = True
     if len(_PROJ) > 32:
         _PROJ.clear()
     _PROJ[key] = (shape, proj)
@@ -290,7 +350,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 elif g[0] == "circle":
                     msp.add_circle(T(v, g[1]), g[2], dxfattribs=a)
                 else:
-                    msp.add_lwpolyline([T(v, p) for p in g[1]], dxfattribs=a)
+                    msp.add_lwpolyline([T(v, p) for p in g[1]], dxfattribs=dict(a, flags=128))  # dashes run on
 
     # centre marks and centre lines
     for c in part.get("centers", []):

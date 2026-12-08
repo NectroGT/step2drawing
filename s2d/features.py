@@ -213,6 +213,8 @@ def _chamfers(comp, F):
     from OCP.TopAbs import TopAbs_IN
     from OCP.gp import gp_Pnt
     solids = comp.Solids() if hasattr(comp, "Solids") else [comp]
+    boxes = [so.BoundingBox() for so in solids]
+    classifiers = [None] * len(solids)                  # built on first use: setting one up is the slow part
 
     def faces_open_air(f, n, size):
         """a line out of the face's middle along its outward normal stays clear of the part (a real chamfer).
@@ -222,10 +224,19 @@ def _chamfers(comp, F):
         while d <= big:
             q = c + n * d; d *= 1.6
             p = gp_Pnt(q.x, q.y, q.z)
-            for so in solids:
-                cl = BRepClass3d_SolidClassifier(so.wrapped, p, 1e-6)
-                if cl.State() == TopAbs_IN:
+            near = False
+            for i, (so, bb) in enumerate(zip(solids, boxes)):
+                if not (bb.xmin - 1e-6 <= q.x <= bb.xmax + 1e-6 and bb.ymin - 1e-6 <= q.y <= bb.ymax + 1e-6
+                        and bb.zmin - 1e-6 <= q.z <= bb.zmax + 1e-6):
+                    continue                            # outside the solid's box: cannot be inside it
+                near = True
+                if classifiers[i] is None:
+                    classifiers[i] = BRepClass3d_SolidClassifier(so.wrapped)
+                classifiers[i].Perform(p, 1e-6)
+                if classifiers[i].State() == TopAbs_IN:
                     return False
+            if not near:                                # a ray that has left every (convex) box never comes back
+                return True
         return True
 
     groups = {}
