@@ -356,6 +356,30 @@ def candidates(F):
                 md = dict(zip(AX, g["mid_dir"]))
                 anc_r["ang"] = math.degrees(math.atan2(md[view[1]], md[view[0]]))
             add(("rad", rv(g["dia"] / 2)), "radius_concave" if g["internal"] else "radius_convex", anc_r)
+    # how many arcs of the same kind share each radius ("4X R20"); not a model feature. Arcs are grouped by
+    # direction, concave or convex, relief (more than a half circle) or plain corner, and depth, so the small
+    # blends where a relief meets a slot wall are not counted with the reliefs. The callout points at the
+    # main group: concave before convex, then the largest.
+    for c in C.values():
+        if c["kind"] != "rad":
+            continue
+        grp = collections.defaultdict(list)
+        for g in F["cyl"]:
+            if not g["full"] and rv(g["dia"] / 2) == c["value"]:
+                grp[(g["axis"], g["internal"], g["span"] > math.pi, rv(g["lo"], 1), rv(g["hi"], 1))].append(g)
+        if not grp:
+            c["n_same"] = 1
+            continue
+        k_, gs = max(grp.items(), key=lambda kv: (kv[0][1], len(kv[1]), kv[0][0] == c["anchor"]["axis"]))
+        c["n_same"] = len(gs)
+        g = gs[0]; a, o = g["axis"], g["other"]
+        anc_r = dict(type="rad", axis=a, center={a: (g["lo"] + g["hi"]) / 2, o[0]: g["c"][0], o[1]: g["c"][1]},
+                     r=g["dia"] / 2)
+        if g.get("mid_dir"):
+            view = {"z": ("x", "y"), "x": ("y", "z"), "y": ("x", "z")}[a]
+            md = dict(zip(AX, g["mid_dir"]))
+            anc_r["ang"] = math.degrees(math.atan2(md[view[1]], md[view[0]]))
+        c["anchor"] = anc_r
     # depth of blind holes and counterbores: round holes that stop inside the part
     for g in F["cyl"]:
         a, o = g["axis"], g["other"]

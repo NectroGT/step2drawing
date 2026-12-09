@@ -11,6 +11,7 @@ the DXF header ($USERR1) so the plot uses exactly the scale the title block stat
 import math
 
 PAGE = (420.0, 297.0)                    # A3 landscape, mm
+PAGES = [PAGE, (594.0, 420.0), (841.0, 594.0)]   # A3, A2, A1: bigger pages for enlarged sheets
 MARGIN = 5.0
 PT = 72.0 / 25.4                         # points per mm
 CAP = 0.72                               # cap height / font size of the PDF font: DXF text height is cap height
@@ -160,6 +161,9 @@ def sheet_figure(doc, k=None, page=PAGE, extents=None):
     x0, y0, x1, y1 = extents
     if not k:
         k = doc.header.get("$USERR1", 0) or 0
+        pw, ph = doc.header.get("$USERR2", 0) or 0, doc.header.get("$USERR3", 0) or 0
+        if pw > 0 and ph > 0:                                  # the sheet's own page (A2 / A1 when enlarged)
+            page = (pw, ph)
     if not k:
         k = min((page[0] - 2 * MARGIN) / (x1 - x0), (page[1] - 2 * MARGIN) / (y1 - y0))
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2

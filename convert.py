@@ -54,6 +54,20 @@ class _Shape:
         bb = s.BoundingBox()
         self.size = max(bb.DiagonalLength, 1e-9)
         self.vol, self.area, self.nf = s.Volume(), s.Area(), len(s.Faces())
+        self._faces = None
+
+    def faces(self):
+        """Face areas and centres of mass (about the solid's centre). Unlike vertices, a face's centre does not
+        move when the CAD program puts a curved face's seam somewhere else."""
+        if self._faces is None:
+            from OCP.GProp import GProp_GProps
+            from OCP.BRepGProp import BRepGProp
+            A, C = [], []
+            for f in self.s.Faces():
+                p = GProp_GProps(); BRepGProp.SurfaceProperties_s(f.wrapped, p)
+                c = p.CentreOfMass(); A.append(p.Mass()); C.append((c.X(), c.Y(), c.Z()))
+            self._faces = (np.array(A), np.array(C).reshape(-1, 3) - self.c)
+        return self._faces
 
     def _overlaps(self, o, R):
         """Moved onto o by rotation R (about the centres of mass), does this solid fill o completely?"""
@@ -87,7 +101,15 @@ class _Shape:
             for R in rots:
                 if np.linalg.norm((self.v @ R.T)[:, None, :] - o.v[None, :, :], axis=2).min(axis=1).max() <= tol:
                     return True
-        # vertices can sit differently on curved faces (seams), so settle it with the solids themselves
+        # vertices can sit differently on curved faces (seams). Faces split the same way (same areas, one for one):
+        # the same part has a rotation putting every face centre on one of the other's, a mirror image has none
+        (a1, c1), (a2, c2) = self.faces(), o.faces()
+        if len(a1) == len(a2) and np.allclose(np.sort(a1), np.sort(a2), rtol=1e-4, atol=1e-9 * self.size ** 2):
+            return any(np.linalg.norm((c1 @ R.T)[:, None, :] - c2[None, :, :], axis=2).min(axis=1).max() <= tol
+                       for R in rots)
+        # otherwise settle it with the solids themselves (slow), best-aligned rotation first
+        if len(self.v) and len(o.v):
+            rots.sort(key=lambda R: np.linalg.norm((self.v @ R.T)[:, None, :] - o.v[None, :, :], axis=2).min(axis=1).mean())
         return any(self._overlaps(o, R) for R in rots)
 
 
@@ -185,7 +207,7 @@ def cand_label(c):
     elif c["kind"] == "ang":
         what = f"{v}°"
     elif c["kind"] == "rad":
-        what = f"R{v}"
+        what = (f"{c['n_same']}X " if c.get("n_same", 1) > 1 else "") + f"R{v}"
     else:
         what = (spec.get("text") or "Ø<>").replace("<>", v)
     kinds = [SRC_NAME.get(s, s) + (" from far edge" if s == "hole_pos" and c.get("from_far") and len(c["srcs"]) == 1 else "")
@@ -277,6 +299,10 @@ def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False, prev
     n_rule = len(dims) - len(base_dims)
     part = dict(shape=comp, family=name, dims=dims, units=unit,
                 centers=hole_centers(F), axes=axes, notes=[])
+    try:                                              # labels moved by hand in the web app (see app.py)
+        part["moves"] = json.load(open(os.path.join(folder, "moves.json"), encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        pass
     # an upright turned part's side view is its front view again: leave it out (as turned parts are drawn)
     on_right = any(x.get("view") == "right" for x in dims + part["centers"] + axes)
     if turned_axis(solid) == "z" and not on_right:

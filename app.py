@@ -2,7 +2,7 @@
 
 Runs on Hugging Face Spaces (Gradio SDK) or locally:  python app.py
 """
-import base64, collections, glob, hashlib, html, json, os, shutil, tempfile, uuid, zipfile
+import base64, collections, glob, hashlib, html, json, math, os, shutil, tempfile, uuid, zipfile
 
 import gradio as gr
 import joblib
@@ -167,6 +167,74 @@ def redraw(out, item, chosen):
                  'press <b>Update PDFs and ZIP</b>, switch part or send the correction.</div>'), True
 
 
+def _part_folder(out, item):
+    r = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
+    return os.path.join(out, next(p for p in r["parts"] if p["item"] == item)["folder"])
+
+
+def _redraw_with_moves(out, item, chosen):
+    if not chosen:
+        raise gr.Error("Keep at least one dimension ticked.")
+    try:
+        redraw_part(out, item, [json.loads(k) for k in chosen], MODEL, rebuild=False, preview=True)
+    except Exception as e:
+        raise gr.Error(f"Redraw failed: {type(e).__name__}: {e}")
+    for k in [k for k, v in _CACHE.items() if v[3] == out]:      # this result is no longer the model's own
+        _CACHE.pop(k)
+    return os.path.join(_part_folder(out, item), "drawing.png")
+
+
+def sheet_click(out, item, chosen, pick, evt: gr.SelectData):
+    """Move a label by hand: the first click on the sheet picks the nearest value, the second puts it there."""
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    folder = _part_folder(out, item)
+    try:
+        L = json.load(open(os.path.join(folder, "label_pos.json"), encoding="utf-8"))
+    except FileNotFoundError:
+        raise gr.Error("This sheet has no label positions yet: tick or untick a dimension once to redraw it.")
+    from PIL import Image
+    W, H = Image.open(os.path.join(folder, "drawing.png")).size
+    X0, Y0, X1, Y1 = L["extents"]
+    px, py = evt.index[0], evt.index[1]
+    x, y = X0 + px / W * (X1 - X0), Y1 - py / H * (Y1 - Y0)          # sheet coordinates of the click
+    near = min(L["labels"], key=lambda l: math.hypot(l["x"] - x, l["y"] - y), default=None)
+    near_px = near and math.hypot((near["x"] - x) / (X1 - X0) * W, (near["y"] - y) / (Y1 - Y0) * H)
+    if not pick or pick[0] != item:                   # first click: which label
+        if near is None or near_px > 0.035 * W:
+            return gr.update(), ('<div class="s2d-note">Click on a value or callout on the sheet to pick it, then '
+                                 'click where it should go.</div>'), None, gr.update()
+        return gr.update(), (f'<div class="s2d-note">Picked <b>{html.escape(near["text"])}</b>. Now click where it '
+                             'should go (click it again to cancel).</div>'), [item, near["id"], near["text"]], gr.update()
+    _, lid, ltxt = pick
+    if near is not None and near["id"] == lid and near_px <= 0.035 * W:
+        return gr.update(), '<div class="s2d-note">Cancelled.</div>', None, gr.update()
+    lab = next((l for l in L["labels"] if l["id"] == lid), None)
+    v = lab["view"] if lab else "top"
+    ox, oy = L["off"][v]
+    path = os.path.join(folder, "moves.json")
+    try:
+        moves = json.load(open(path, encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        moves = {}
+    moves[lid] = [v, (x - ox) / L["scale"], (y - oy) / L["scale"]]   # true size, from the view's origin
+    json.dump(moves, open(path, "w", encoding="utf-8"))
+    png = _redraw_with_moves(out, item, chosen)
+    return png, (f'<div class="s2d-note">Moved <b>{html.escape(ltxt)}</b>. Pick another label to move, or press '
+                 '<b>Update PDFs and ZIP</b>.</div>'), None, True
+
+
+def reset_moves(out, item, chosen):
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    path = os.path.join(_part_folder(out, item), "moves.json")
+    if not os.path.exists(path):
+        return gr.update(), '<div class="s2d-note">No labels on this sheet have been moved.</div>', None, gr.update()
+    os.remove(path)
+    return (_redraw_with_moves(out, item, chosen),
+            '<div class="s2d-note">Every label on this sheet is back where the layout puts it.</div>', None, True)
+
+
 def rebuild(out, dirty):
     """Bring the PDFs, ZIP and sheet previews up to date after quick redraws (nothing to do if none)."""
     if not out or not dirty:
@@ -327,6 +395,9 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
                                             elem_classes="s2d-cands")
             with gr.Column(scale=7, min_width=320):
                 part_png = gr.Image(label="This part's sheet", type="filepath", interactive=False, height=520)
+                gr.HTML('<div class="s2d-tip">To move a label into empty space: click its value on the sheet, then '
+                        'click where it should go. It stays there through later redraws.</div>')
+                reset_btn = gr.Button("Put moved labels back", variant="secondary", size="sm")
         consent = gr.Checkbox(label="I agree to this part's 3D geometry and my dimension choice being stored and "
                                     "used to train the model. Don't tick this for confidential parts.", value=False)
         with gr.Row():
@@ -334,6 +405,7 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
             send_btn = gr.Button("Send correction to improve the model", variant="primary")
         status = gr.HTML()
         dirty = gr.State(False)            # quick redraws not yet in the PDFs and ZIP
+        pick = gr.State(None)              # [part, label id, text] picked to move, waiting for where it goes
     gr.HTML(padding=False, value='<div class="s2d-footer">Dimensions are picked by a gradient-boosted model trained on reviewed '
             'real parts and synthetic parts. Always check a drawing before manufacturing.</div>')
     btn.click(run, [inp, units], [out_files, gallery, summary, out_state, editor, part_dd, cand_box, part_png, cand_note],
@@ -345,6 +417,9 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
     cand_box.input(redraw, [out_state, part_dd, cand_box], [part_png, status, dirty], trigger_mode="always_last",
                    show_progress="minimal", concurrency_limit=2)
     update_btn.click(rebuild, [out_state, dirty], pdf_outs)
+    part_png.select(sheet_click, [out_state, part_dd, cand_box, pick], [part_png, status, pick, dirty],
+                    show_progress="minimal", concurrency_limit=2)
+    reset_btn.click(reset_moves, [out_state, part_dd, cand_box], [part_png, status, pick, dirty])
     send_btn.click(send, [out_state, part_dd, cand_box, consent], [status]).success(
         rebuild, [out_state, dirty], [out_files, gallery, gr.State(), dirty], show_progress="hidden")
 

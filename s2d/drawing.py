@@ -179,6 +179,8 @@ def _chain(geoms):
 
 _PROJ = {}
 SLOW_VIEW_SEC = 4.0     # an exact view slower than this: draw the part's other views the fast way
+PAGE_TEXT_MM = 3.0    # printed text height an enlarged sheet keeps (page grows A3 -> A2 -> A1 for it)
+CALLOUT_TEXT = 0.8    # leader callout text height, as a fraction of the dimension text height
 
 
 def _projected(shape):
@@ -230,6 +232,138 @@ def gkey(g, nd=3):
     return ("poly",) + tuple(min(pts, pts[::-1]))
 
 
+def ordinate_positions(vis, tol, min_len=0.0):
+    """Where a view's features sit, for ordinate dimensions: the x of every vertical edge and every hole centre,
+    and the y of every horizontal edge and hole centre (visible edges only, as drawn), each once."""
+    xs, ys = [], []
+    for g in vis:
+        if g[0] == "line":
+            (ax, ay), (bx, by) = g[1], g[2]
+            if abs(ax - bx) <= tol and abs(ay - by) >= min_len:
+                xs.append((ax + bx) / 2)
+            elif abs(ay - by) <= tol and abs(ax - bx) >= min_len:
+                ys.append((ay + by) / 2)
+        elif g[0] == "circle":
+            xs.append(g[1][0]); ys.append(g[1][1])
+
+    def merged(v):
+        out = []
+        for p in sorted(v):
+            if out and p - out[-1][-1] <= tol:
+                out[-1].append(p)
+            else:
+                out.append([p])
+        return [sum(c) / len(c) for c in out]
+    return merged(xs), merged(ys)
+
+
+def ordinate_spans(vis, tol):
+    """For each edge / hole centre position (as ordinate_positions finds them), how far the feature itself runs
+    across the view: [(position, low end, high end)] for x and for y, so an ordinate's line can reach it."""
+    xs, ys = [], []
+    for g in vis:
+        if g[0] == "line":
+            (ax, ay), (bx, by) = g[1], g[2]
+            if abs(ax - bx) <= tol:
+                xs.append(((ax + bx) / 2, min(ay, by), max(ay, by)))
+            elif abs(ay - by) <= tol:
+                ys.append(((ay + by) / 2, min(ax, bx), max(ax, bx)))
+            else:                                        # an angled edge (a chamfer): its two ends
+                for x_, y_ in ((ax, ay), (bx, by)):
+                    xs.append((x_, y_, y_)); ys.append((y_, x_, x_))
+        elif g[0] == "circle":
+            xs.append((g[1][0], g[1][1], g[1][1])); ys.append((g[1][1], g[1][0], g[1][0]))
+        elif g[0] == "poly" and len(g[1]) >= 3:
+            P = g[1]
+            for x_, y_ in (P[0], P[-1]):                 # its ends (where a fillet meets the next edge)
+                xs.append((x_, y_, y_)); ys.append((y_, x_, x_))
+            c = _arc_centre(P[0], P[len(P) // 2], P[-1])
+            if c is not None:                            # an arc: its centre, reaching across the arc
+                r = math.dist(c, P[0])
+                if r > tol and all(abs(math.dist(c, q) - r) <= max(tol, 0.01 * r) for q in P):
+                    xs.append((c[0], min(q[1] for q in P), max(q[1] for q in P)))
+                    ys.append((c[1], min(q[0] for q in P), max(q[0] for q in P)))
+    return xs, ys
+
+
+def _arc_centre(a, b, c):
+    """Centre of the circle through three points (None if they are in line)."""
+    d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
+    if abs(d) < 1e-12:
+        return None
+    s_ = lambda p: p[0] ** 2 + p[1] ** 2
+    return ((s_(a) * (b[1] - c[1]) + s_(b) * (c[1] - a[1]) + s_(c) * (a[1] - b[1])) / d,
+            (s_(a) * (c[0] - b[0]) + s_(b) * (a[0] - c[0]) + s_(c) * (b[0] - a[0])) / d)
+
+
+ORDINATE_MAX_GROW = 2.0   # the most a plan view is enlarged for its ordinate labels
+ORDINATE_MIN = 30      # edge and hole positions in the plan view from which it is dimensioned by ordinates
+
+
+def _covered_by_ordinate(d):
+    """A length along the plan view's two directions: the ordinate rows give both its ends already."""
+    if d["kind"] not in ("h", "v"):
+        return False
+    try:
+        key = json.loads(d.get("name") or "null")
+    except ValueError:
+        key = None
+    if isinstance(key, list) and key:
+        return key[0] == "lin" and key[1] in ("x", "y")
+    return d["view"] == "top"
+
+
+def _pack_tiers(alts, t0, th):
+    """Hole sizes moved to the side view, as dimensions from their side_alt: sizes whose values do not overlap
+    share a tier (short extension lines), the rest stack outward from tier t0 + 1."""
+    tiers_, out = [], []
+    for d in alts:
+        sa = d["side_alt"]; cx_ = (sa["p1"][0] + sa["p2"][0]) / 2
+        w_ = (len((sa.get("text") or "<>").replace("<>", _fmt(d["value"]))) * 0.68 + 1.5) * th
+        lo_, hi_ = min(cx_ - w_ / 2, sa["p1"][0], sa["p2"][0]), max(cx_ + w_ / 2, sa["p1"][0], sa["p2"][0])
+        t_ = next((i for i, spans in enumerate(tiers_) if all(hi_ < a_ or lo_ > b_ for a_, b_ in spans)), None)
+        if t_ is None:
+            tiers_.append([]); t_ = len(tiers_) - 1
+        tiers_[t_].append((lo_, hi_))
+        out.append({k: v for k, v in dict(sa, value=d["value"], name=d["name"], tier=t0 + t_ + 1).items()
+                    if k not in ("lo_p1", "lo_p2")})
+    return out
+
+
+def _label_text(dm, scl):
+    """A dimension's text as the sheet shows it (for the web app's list of labels)."""
+    v = _fmt(dm["value"])
+    if dm["kind"] == "ang":
+        return (dm.get("text") or "<>").replace("<>", f'{dm["value"]:.1f}'.rstrip("0").rstrip(".") + "°")
+    t = dm.get("text") or "<>"
+    if dm["kind"] == "rad":
+        t = t.replace("R<>", "<>").replace("<>", "R" + v)
+    return t.replace("<>", v)
+
+
+def _fmt(v):
+    """A value as the dimensions show it (two decimals at most, no trailing zeros)."""
+    s = f"{v:.2f}".rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def _spread(targets, pitch):
+    """Label positions as close as possible to their targets (sorted), at least pitch apart: overlapping labels
+    form a cluster centred on the mean of its targets."""
+    cl = [[t] for t in targets]
+    while True:
+        pos = []
+        for c in cl:
+            m = sum(c) / len(c)
+            pos.append([m + (k - (len(c) - 1) / 2) * pitch for k in range(len(c))])
+        for i in range(len(cl) - 1):
+            if pos[i][-1] + pitch > pos[i + 1][0] + 1e-9:
+                cl[i:i + 2] = [cl[i] + cl[i + 1]]
+                break
+        else:
+            return [p for ps in pos for p in ps]
+
+
 def bbox2d(geoms):
     xs, ys = [], []
     for g in geoms:
@@ -254,6 +388,9 @@ def _scaled(part, k):
         for f in ("r", "at"):
             if d.get(f) is not None:
                 d[f] = d[f] * k
+        if d.get("side_alt"):
+            d["side_alt"] = dict(d["side_alt"], **{f: S(d["side_alt"][f]) for f in ("p1", "p2", "lo_p1", "lo_p2")
+                                                   if f in d["side_alt"]})
         dims.append(d)
     centers = [dict(c, c=S(c["c"]), r=c["r"] * k) for c in part.get("centers", [])]
     axes = []
@@ -286,9 +423,64 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     shape0 = shape
     if SCL != 1:
         part = _scaled(part, SCL); shape = part["shape"]; size *= SCL
-    th = max(2.5, round(size / 28, 1))         # text height
+    th = part.get("_th") or max(2.5, round(size / 28, 1))         # text height (kept when a view is enlarged)
     gap = 9 * th                               # spacing between views (room for dims)
     sp = 2.6 * th                              # spacing between dimension tiers
+
+    proj = cache.get("proj") if cache.get("proj_scl") == SCL else None
+    if proj is None:
+        raw = cache.get("proj_raw") or _projected(shape0)
+        cache["proj_raw"] = raw
+        proj = raw if SCL == 1 else {v: ([_scale_geom(g, SCL) for g in vg], [_scale_geom(g, SCL) for g in hg])
+                                     for v, (vg, hg) in raw.items()}
+        cache["proj"], cache["proj_scl"] = proj, SCL
+    # views left out (a turned part's side view repeats its front view)
+    views = [v for v in VIEWS if v not in part.get("skip_views", ())]
+    bb = {v: bbox2d(proj[v][0] + proj[v][1]) for v in views}
+
+    # a plan view full of features: every edge and hole located from one datum (ordinate dimensions) in rows
+    # around the view, instead of separate length dimensions along its two directions. Plate-like parts only
+    # (seen from above, thinner than they are long and wide): a screw's thread rings are not features to locate
+    ordv = None
+    ord_pick = {"x": [], "y": []}                   # positions the ticked lengths along x / y end at
+    plate = bb0.zlen < 0.75 * min(bb0.xlen, bb0.ylen)
+    if "top" in views and part.get("ordinate", True) and plate and not _stacked_rings(shape0):
+        oxs, oys = ordinate_positions(proj["top"][0], 1e-3 * size + 1e-6)
+        if len(oxs) + len(oys) >= ORDINATE_MIN:
+            ordv = "top"
+            # the ordinate rows show the ends of the ticked lengths along the plan view (the dimension list's
+            # choice, the model's by default), not each one as its own dimension
+            for d in part["dims"]:
+                if _covered_by_ordinate(d):
+                    k_ = 0 if d["kind"] == "h" else 1          # x along a horizontal dim, y along a vertical one
+                    ax_ = "x" if (d["kind"] == "h" and d["view"] in ("front", "top")) else "y"
+                    if ax_ == "y" and d["view"] == "right":
+                        k_ = 0
+                    ord_pick[ax_] += [d["p1"][k_], d["p2"][k_]]
+            part = dict(part, dims=[d for d in part["dims"] if not _covered_by_ordinate(d)])
+            # the plan view is full of ordinates: hole sizes go across the holes in the side view instead
+            if "right" in views:
+                alts = sorted((d for d in part["dims"] if d["kind"] == "dia" and d["view"] == "top" and d.get("side_alt")),
+                              key=lambda d: d["value"])
+                rest = [d for d in part["dims"] if not (d["kind"] == "dia" and d["view"] == "top" and d.get("side_alt"))]
+                # holes that line up in the side view (a counterbore over its hole, or holes at the same height):
+                # the largest is dimensioned above the view, the others across the bottom face, below it
+                span = lambda d: sorted((d["side_alt"]["p1"][0], d["side_alt"]["p2"][0]))
+                over = lambda a_, b_: span(a_)[0] < span(b_)[1] and span(b_)[0] < span(a_)[1]
+                ups, downs = [], []
+                for d in sorted(alts, key=lambda d: -d["value"]):
+                    if any(over(d, u) for u in ups) and "lo_p1" in d["side_alt"]:
+                        sa = d["side_alt"]
+                        downs.append(dict(d, side_alt=dict(sa, p1=sa["lo_p1"], p2=sa["lo_p2"], side="below")))
+                    else:
+                        ups.append(d)
+                moved_ = []
+                for side_, grp_ in (("above", sorted(ups, key=lambda d: d["value"])), ("below", sorted(downs, key=lambda d: d["value"]))):
+                    t0 = max((d.get("tier", 0) for d in rest if d["view"] == "right" and d["kind"] == "h"
+                              and d.get("side") == side_ and d.get("at") is None), default=0)
+                    moved_ += _pack_tiers(grp_, t0, th)
+                part = dict(part, dims=rest + moved_)
+
     # all text reads horizontally, so a stack of vertical dimensions needs room for the widest value
     def _w(d):
         t = (d.get("text") or "<>").replace("<>", f'{d["value"]:g}')
@@ -297,16 +489,6 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     spv = max(sp, max((_w(d) for d in vdims), default=0) + 1.2 * th)
     vt = max((d.get("tier", 1) for d in vdims if d.get("at") is None), default=0)
     gapx = gap + vt * (spv - sp)
-
-    proj = cache.get("proj")
-    if proj is None:
-        proj = _projected(shape0)
-        if SCL != 1:
-            proj = {v: ([_scale_geom(g, SCL) for g in vg], [_scale_geom(g, SCL) for g in hg]) for v, (vg, hg) in proj.items()}
-        cache["proj"] = proj
-    # views left out (a turned part's side view repeats its front view)
-    views = [v for v in VIEWS if v not in part.get("skip_views", ())]
-    bb = {v: bbox2d(proj[v][0] + proj[v][1]) for v in views}
 
     # third-angle layout: top above front, right to the right of front, iso top-right
     off = {"front": (0.0, 0.0)}
@@ -330,6 +512,8 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     # closed filled arrowheads (dimblk "" with no tick size), as on most mechanical drawings
     ds = dict(dimblk="", dimblk1="", dimblk2="", dimldrblk="", dimtsz=0, dimtxt=th, dimasz=th * 0.9, dimexo=th * 0.4, dimexe=th * 0.5, dimgap=th * 0.35,
               dimdec=2, dimzin=8, dimdsep=ord('.'), dimlfac=1.0 / SCL, dimtih=1, dimtoh=1, dimclrd=5, dimclre=5, dimclrt=7)
+    cth = CALLOUT_TEXT * th                    # hole and radius callouts on leaders: smaller than the dimension values
+    dsc = dict(ds, dimtxt=cth, dimgap=cth * 0.35)
 
     def _drop(dr):
         name = dr.dimension.dxf.geometry
@@ -339,6 +523,16 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
     def T(view, p):
         o = off[view]; return (p[0] + o[0], p[1] + o[1])
+
+    # labels a person moved (web app): id -> [view, x, y], true size from the view's origin, so a moved label
+    # stays put when views shift or the scale changes
+    moves = part.get("moves") or {}
+
+    def target(mid):
+        m = moves.get(mid) if mid else None
+        if not m or m[0] not in off:
+            return None
+        return (m[1] * SCL + off[m[0]][0], m[2] * SCL + off[m[0]][1])
 
     for v in views:
         # the 3D view shows the part's shape at a glance: without hidden lines, as on most drawings
@@ -364,7 +558,31 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             msp.add_line(T(a["view"], a["p1"]), T(a["view"], a["p2"]), dxfattribs={"layer": "CENTER"})
 
     # dimensions: each one is tried in a few positions; the first whose text collides with nothing wins
+    def build_moved(dm):
+        v, loc = dm["view"], dm["mv"]
+        if dm["kind"] in ("h", "v"):                   # the dimension line runs through the value
+            vt_ = {"dimtad": 0} if dm["kind"] == "v" else {}
+            p1, p2 = T(v, dm["p1"]), T(v, dm["p2"])
+            k_ = 0 if dm["kind"] == "h" else 1
+            lo_, hi_ = sorted((p1[k_], p2[k_]))
+            near = lo_ - 4 * th <= loc[k_] <= hi_ + 4 * th
+            # well beside its span: the line stays between the arrows, and a leader runs out to the value
+            return msp.add_linear_dim(base=loc, p1=p1, p2=p2, angle=0 if dm["kind"] == "h" else 90,
+                                      text=dm.get("text") or "<>", location=loc,
+                                      override=dict(ds, dimtmove=0 if near else 2, **vt_), dxfattribs={"layer": "DIM"})
+        if dm["kind"] == "dia":
+            return msp.add_diameter_dim(center=T(v, dm["c"]), radius=dm["r"], location=loc,
+                                        text=(dm.get("text") or "<>").replace("Ø<>", "<>"),
+                                        override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+        if dm["kind"] == "rad":
+            return msp.add_radius_dim(center=T(v, dm["c"]), radius=dm["r"], location=loc,
+                                      text=(dm.get("text") or "<>").replace("R<>", "<>"),
+                                      override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+        return build(dict(dm, mv=None, loc=loc))     # an angle: its value on a leader from the arc
+
     def build(dm):
+        if dm.get("mv"):
+            return build_moved(dm)
         v = dm["view"]; x0, y0, x1, y1 = bb[v]
         if dm["kind"] in ("h", "v"):
             p1, p2 = T(v, dm["p1"]), T(v, dm["p2"])
@@ -413,12 +631,12 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 if k:                                # stack further callouts above/below the first one
                     loc = (loc[0], loc[1] + (k if (uy >= 0 or dm.get("loc")) else -k) * 2.6 * th)
                 d = msp.add_diameter_dim(center=(cx, cy), radius=dm["r"], location=loc, text=txt,
-                                         override=dict(ds, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+                                         override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
             else:                            # short callout: leader out of the circle, horizontal text
                 cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
                 t = dm["r"] + (2.0 + dm.get("push", 0)) * th
                 d = msp.add_diameter_dim(center=(cx, cy), radius=dm["r"], location=(cx + t * ux, cy + t * uy),
-                                         text=txt, override=dict(ds, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+                                         text=txt, override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
         elif dm["kind"] == "ang":
             c = T(v, dm["vertex"]); pa = T(v, dm["p_line"]); pb = T(v, dm["p_ref"])
             if (pa[0] - c[0]) * (pb[1] - c[1]) - (pa[1] - c[1]) * (pb[0] - c[0]) < 0:
@@ -444,7 +662,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             t = max(min(tx, ty), dm["r"]) + (1.5 + dm.get("push", 0)) * th
             d = msp.add_radius_dim(center=(cx, cy), radius=dm["r"], location=(cx + t * ux, cy + t * uy),
                                    text=(dm.get("text") or "<>").replace("R<>", "<>"),
-                                   override=dict(ds, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+                                   override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
         elif dm.get("inside") and dm["r"] > 2.2 * th:   # concave arc with room: text in the hollow, just off the arc
             cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
             # the text must sit between the centre and the arc (on the arc's side), or the arrow lands on the far
@@ -452,18 +670,18 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             s_ = max(0.35 * dm["r"], dm["r"] - (3.5 + 2.5 * dm.get("push", 0)) * th)
             d = msp.add_radius_dim(center=(cx, cy), radius=dm["r"], location=(cx + s_ * ux, cy + s_ * uy),
                                    text=(dm.get("text") or "<>").replace("R<>", "<>"),
-                                   override=dict(ds, dimtih=1, dimtix=1), dxfattribs={"layer": "DIM"})
+                                   override=dict(dsc, dimtih=1, dimtix=1), dxfattribs={"layer": "DIM"})
         else:                                  # leader from outside the arc, horizontal text
             cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
             t = dm["r"] + (2.0 + dm.get("push", 0)) * th
             d = msp.add_radius_dim(center=(cx, cy), radius=dm["r"], location=(cx + t * ux, cy + t * uy),
                                    text=(dm.get("text") or "<>").replace("R<>", "<>"),
-                                   override=dict(ds, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+                                   override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
         return d
 
 
     def tw(dm):                                       # rough text width
-        return max(2, len(str(dm.get("text") or "")) + len(f'{dm["value"]:g}')) * 0.62 * th
+        return max(2, len(str(dm.get("text") or "")) + len(f'{dm["value"]:g}')) * 0.62 * (cth if dm["kind"] in ("dia", "rad") else th)
 
     def variants(dm):
         k = dm["kind"]
@@ -555,17 +773,18 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                     except Exception:
                         n = 0
                     rot = abs((e.dxf.get("rotation", 0) or 0) % 180 - 90) < 45       # vertical text
-                    want = n * 0.68 * th                     # rendered width runs wider than ezdxf's estimate
+                    h_ = (e.dxf.get("char_height") if t == "MTEXT" else e.dxf.get("height")) or th
+                    want = n * 0.68 * h_                     # rendered width runs wider than ezdxf's estimate
                     # ezdxf's estimate also wraps longer one-line values onto several lines: a value is one line
                     # (middle-attached, so centred where the estimate is centred)
                     if rot:
                         cy_ = (y0_ + y1_) / 2; y0_, y1_ = cy_ - want / 2, cy_ + want / 2
-                        if (x1_ - x0_) > 1.3 * th:
-                            cx_ = (x0_ + x1_) / 2; x0_, x1_ = cx_ - 0.6 * th, cx_ + 0.6 * th
+                        if (x1_ - x0_) > 1.3 * h_:
+                            cx_ = (x0_ + x1_) / 2; x0_, x1_ = cx_ - 0.6 * h_, cx_ + 0.6 * h_
                     else:
                         cx_ = (x0_ + x1_) / 2; x0_, x1_ = cx_ - want / 2, cx_ + want / 2
-                        if (y1_ - y0_) > 1.3 * th:
-                            cy_ = (y0_ + y1_) / 2; y0_, y1_ = cy_ - 0.6 * th, cy_ + 0.6 * th
+                        if (y1_ - y0_) > 1.3 * h_:
+                            cy_ = (y0_ + y1_) / 2; y0_, y1_ = cy_ - 0.6 * h_, cy_ + 0.6 * h_
                     boxes.append((x0_ - g, y0_ - g, x1_ + g, y1_ + g))
             elif t == "LINE":
                 segs.append(((e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y)))
@@ -776,6 +995,22 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         if cand["kind"] in ("h", "v") and cand.get("shift"):   # leader shelves under callouts stay
             open_text(d, boxes)
             boxes, segs = parts_of(d)
+        if cand["kind"] in ("h", "v") and boxes:         # value slid past an arrow: the dimension line runs out to it
+            k_ = 0 if cand["kind"] == "h" else 1
+            dp = d.dimension.dxf.defpoint                # on the dimension line
+            ends = sorted((d.dimension.dxf.defpoint2[k_], d.dimension.dxf.defpoint3[k_]))
+            q = boxes[0]
+            if q[k_] > ends[1] + 0.5 * th or q[k_ + 2] < ends[0] - 0.5 * th:
+                a_ = [dp[0], dp[1]]; b_ = [dp[0], dp[1]]
+                # stop short of the value as printed (wider than its box: about 0.8 of its height a character)
+                mt = next((e for e in doc.blocks.get(d.dimension.dxf.geometry) if e.dxftype() == "MTEXT"), None)
+                c_, half = (q[k_] + q[k_ + 2]) / 2, (q[k_ + 2] - q[k_]) / 2
+                if mt is not None and k_ == 0:
+                    c_, half = mt.dxf.insert[0], len(mt.plain_text()) * 0.4 * mt.dxf.char_height
+                half += 0.5 * th
+                a_[k_], b_[k_] = (ends[1], c_ - half) if q[k_] > ends[1] else (ends[0], c_ + half)
+                doc.blocks.get(d.dimension.dxf.geometry).add_line(tuple(a_), tuple(b_), dxfattribs={"layer": "DIM"})
+                boxes, segs = parts_of(d)
         return d, boxes, segs, arrows_of(d)
 
     # A position's geometry depends only on the position and its view's offset (a re-spaced pass moves views):
@@ -827,13 +1062,209 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 break
         return best
 
+    def ordinates(v):
+        """Ordinate dimensions of view v, drawn as lines and text: each edge / hole position's value from the
+        datum (near the middle of the view, where the most positions mirror about it), in a row outside
+        the view on the side where the part's outline is nearest. Crowded labels spread apart along the row with
+        a jog in their extension line; if a row still does not fit, all the labels get smaller."""
+        x0, y0, x1, y1 = bb[v]; x2 = x1
+        tol = 1e-3 * size + 1e-6
+        xs, ys = ordinate_positions(proj[v][0], tol)
+        spans_ = ordinate_spans(proj[v][0], tol)
+
+        def feature(p, k):                               # the features at position p: lowest / highest end
+            hits = [(lo, hi) for q, lo, hi in spans_[k] if abs(q - p) <= 2 * tol]
+            return (min(h[0] for h in hits), max(h[1] for h in hits)) if hits else None
+        segs_v = []                                      # the view's visible edges, for where the outline is
+        for g in proj[v][0]:
+            pts = [g[1], g[2]] if g[0] == "line" else (
+                [(g[1][0] + g[2] * math.cos(t_ * math.pi / 16), g[1][1] + g[2] * math.sin(t_ * math.pi / 16)) for t_ in range(33)]
+                if g[0] == "circle" else g[1])
+            segs_v += list(zip(pts[:-1], pts[1:]))
+
+        def extent(p, k):                                # outline's lowest / highest point on the line coord k == p
+            hits = []
+            for a, b in segs_v:
+                lo_, hi_ = min(a[k], b[k]), max(a[k], b[k])
+                if p < lo_ - tol or p > hi_ + tol:
+                    continue
+                if hi_ - lo_ <= tol:
+                    hits += [a[1 - k], b[1 - k]]
+                else:
+                    t_ = (p - a[k]) / (b[k] - a[k]); hits.append(a[1 - k] + t_ * (b[1 - k] - a[1 - k]))
+            return (min(hits), max(hits)) if hits else None
+
+        def datum(P, lo, hi):
+            """0 in the middle of the view: the point near the middle that the most edge / hole positions mirror
+            about (the centre of a central pocket, say), else the exact middle."""
+            mid = (lo + hi) / 2
+            A = np.array(P, float)
+            best, best_n = mid, 0
+            for i in range(len(P)):
+                for j in range(i, len(P)):
+                    c = (P[i] + P[j]) / 2
+                    if abs(c - mid) > 0.25 * (hi - lo):
+                        continue
+                    n = int((np.abs(A[:, None] - (2 * c - A)[None, :]) <= 2 * tol).any(axis=0).sum())
+                    if n > best_n or (n == best_n and abs(c - mid) < abs(best - mid)):
+                        best, best_n = c, n
+            return best if best_n >= 4 else mid
+        dx, dy = datum(xs, x0, x2), datum(ys, y0, y1)    # from the whole view: it stays put as ticks change
+
+        def picked(P, Q, d0):
+            """The ticked positions (snapped onto the drawn edges / hole centres), each once, plus the 0."""
+            out = []
+            for q in Q:
+                near_ = min(P, key=lambda p: abs(p - q), default=q)
+                q = near_ if abs(near_ - q) <= 0.2 * tol else q     # rounding noise only: 13.5 is not 14
+                if all(abs(q - o) > tol for o in out):
+                    out.append(q)
+            if out and all(abs(d0 - o) > tol for o in out):
+                out.append(d0)
+            return sorted(out)
+        xs, ys = picked(xs, ord_pick["x"], dx), picked(ys, ord_pick["y"], dy)
+
+        # each label goes to the side where the outline is clearly nearer; where neither side is clearly nearer
+        # the labels alternate between the two rows, so neither row gets crowded
+        rows = {"below": [], "above": [], "left": [], "right": []}
+        for k, P, d0, (a0, a1) in ((0, xs, dx, (y0, y1)), (1, ys, dy, (x0, x2))):
+            sides = ("below", "above") if k == 0 else ("left", "right")
+            free = []
+            for p in P:
+                e = extent(p, k) or (a0, a1)
+                pref = ((e[0] - a0) - (a1 - e[1])) / max(a1 - a0, 1e-9)       # < 0: the low side is nearer
+                if abs(pref) >= 0.15:
+                    lo_ = pref < 0
+                    f_ = feature(p, k) or e
+                    rows[sides[0 if lo_ else 1]].append((p, f_[0] if lo_ else f_[1], _fmt(abs(p - d0) / SCL),
+                                                         f"ord:{'xy'[k]}:{(p - d0) / SCL:.2f}"))
+                else:
+                    free.append((p, e))
+            for p, e in free:
+                lo_ = len(rows[sides[0]]) <= len(rows[sides[1]])
+                f_ = feature(p, k) or e
+                rows[sides[0 if lo_ else 1]].append((p, f_[0] if lo_ else f_[1], _fmt(abs(p - d0) / SCL),
+                                                     f"ord:{'xy'[k]}:{(p - d0) / SCL:.2f}"))
+        moved_o = {s_: [r for r in R if target(r[3]) is not None] for s_, R in rows.items()}
+        rows = {s_: [r for r in R if target(r[3]) is None] for s_, R in rows.items()}
+        # one text size for all the labels: smaller if the most crowded row does not fit along the view
+        # a row that does not fit along the view at full text size: draw the part bigger (on a bigger sheet),
+        # and only if it is already as big as it gets, make the labels smaller
+        grow = 1.0
+        for side, R in rows.items():
+            L = x2 - x0 if side in ("below", "above") else y1 - y0
+            if len(R) * 1.6 * th > L + 6 * th:
+                grow = max(grow, (len(R) * 1.6 * th - 6 * th) / max(L, 1e-9))
+        if grow > 1.02 and not part.get("_grown"):
+            return dict(grow=grow)
+        th_o = th
+        for side, R in rows.items():
+            span = (x2 - x0 if side in ("below", "above") else y1 - y0) + 6 * th
+            if len(R) * 1.6 * th_o > span:
+                th_o = max(0.55 * th, span / (1.6 * len(R)))
+        pitch, tg = 1.6 * th_o, 0.3 * th_o
+        boxes, segs, labels = [], [], []
+        ox, oy = off[v]
+        for side, R in moved_o.items():                  # moved by hand: extension line, then a leader to the value
+            sgn = -1 if side in ("below", "left") else 1
+            base = (y0 if sgn < 0 else y1) if side in ("below", "above") else (x0 if sgn < 0 else x2)
+            r0 = base + sgn * 1.2 * th
+            for p, e, txt, oid in R:
+                path = [(p, e + sgn * 0.4 * th), (p, r0)]
+                if side in ("left", "right"):
+                    path = [(b_, a_) for a_, b_ in path]
+                path = [(a_ + ox, b_ + oy) for a_, b_ in path]
+                w = len(txt) * 0.8 * th
+                tx_, ty_ = target(oid)                    # the value centred where it was put
+                right = tx_ >= path[-1][0]
+                path.append((tx_ - (w / 2 + 0.3 * th) * (1 if right else -1), ty_))   # leader to its near end
+                for a_, b_ in zip(path[:-1], path[1:]):
+                    msp.add_line(a_, b_, dxfattribs={"layer": "DIM"}); segs.append((a_, b_))
+                msp.add_text(txt, height=th, dxfattribs={"layer": "TEXT"}).set_placement(
+                    (tx_, ty_), align=TextEntityAlignment.MIDDLE_CENTER)
+                boxes.append((tx_ - w / 2, ty_ - 0.6 * th, tx_ + w / 2, ty_ + 0.6 * th)); labels.append((oid, txt, tx_, ty_))
+        for side, R in rows.items():
+            if not R:
+                continue
+            R.sort()
+            q = _spread([r[0] for r in R], pitch)
+            jog = any(abs(a - r[0]) > 1e-6 for a, r in zip(q, R))
+            sgn = -1 if side in ("below", "left") else 1
+            if side in ("below", "above"):
+                base = (y0 if sgn < 0 else y1)
+            else:
+                base = (x0 if sgn < 0 else x2)
+            r0 = base + sgn * 1.2 * th                    # extension lines reach here, then jog
+            r1 = r0 + sgn * (2.0 * th if jog else 0.0)
+            r2 = r1 + sgn * 0.6 * th                      # the label starts just beyond
+            for (p, e, txt, oid), qq in zip(R, q):
+                start = e + sgn * 0.4 * th                # a small gap at the part's outline
+                path = [(p, start), (p, r0), (qq, r1), (qq, r2)]
+                if side in ("left", "right"):
+                    path = [(b_, a_) for a_, b_ in path]
+                path = [(a_ + ox, b_ + oy) for a_, b_ in path]
+                path = [pt for i_, pt in enumerate(path) if i_ == 0 or math.dist(pt, path[i_ - 1]) > 1e-9]
+                for a_, b_ in zip(path[:-1], path[1:]):
+                    msp.add_line(a_, b_, dxfattribs={"layer": "DIM"}); segs.append((a_, b_))
+                w = len(txt) * 0.8 * th_o
+                ex, ey = path[-1]
+                if side in ("below", "above"):
+                    at = (ex, ey + sgn * tg)
+                    al = TextEntityAlignment.MIDDLE_RIGHT if sgn < 0 else TextEntityAlignment.MIDDLE_LEFT
+                    msp.add_text(txt, height=th_o, rotation=90, dxfattribs={"layer": "TEXT"}).set_placement(at, align=al)
+                    yb0, yb1 = (at[1] - w, at[1]) if sgn < 0 else (at[1], at[1] + w)
+                    boxes.append((at[0] - 0.6 * th_o, yb0, at[0] + 0.6 * th_o, yb1))
+                    labels.append((oid, txt, at[0], (yb0 + yb1) / 2))
+                else:
+                    at = (ex + sgn * tg, ey)
+                    al = TextEntityAlignment.MIDDLE_RIGHT if sgn < 0 else TextEntityAlignment.MIDDLE_LEFT
+                    msp.add_text(txt, height=th_o, dxfattribs={"layer": "TEXT"}).set_placement(at, align=al)
+                    xb0, xb1 = (at[0] - w, at[0]) if sgn < 0 else (at[0], at[0] + w)
+                    boxes.append((xb0, at[1] - 0.6 * th_o, xb1, at[1] + 0.6 * th_o))
+                    labels.append((oid, txt, (xb0 + xb1) / 2, at[1]))
+        dm = dict(kind="ord", view=v, name="ordinates")
+        return dict(score=0.0, d=None, boxes=boxes, segs=segs, cand=dict(dm), dm=dm, arrows=[], fixed=True, labels=labels)
+
     items = []
+    if ordv:
+        it = ordinates(ordv)
+        if "grow" in it:                                 # labels need a bigger view: draw the part bigger, same text
+            k_ = min(it["grow"] * 1.03, ORDINATE_MAX_GROW)
+            return make_drawing(dict(part_in, scale=SCL * k_, _th=th, _grown=True), part_id, dxf_path, png_path, frame,
+                                _depth=_depth, png_dpi=png_dpi, _cache={"proj_raw": cache["proj_raw"]})
+        items.append(it)
+        pts_ = [(b_[0], b_[1]) for b_ in it["boxes"]] + [(b_[2], b_[3]) for b_ in it["boxes"]] + [p_ for s_ in it["segs"] for p_ in s_]
+        if pts_:
+            by_view.setdefault(ordv, []).append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_),
+                                                 max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
     for dm in sorted(part["dims"], key=lambda d: order.get(d["kind"], 3)):
-        it = materialize(place(dm, items))
+        tg_ = target(dm.get("name"))
+        if tg_ is not None:                              # moved by hand: exactly there, never placed again
+            it = materialize(dict(score=0.0, d=None, cand=dict(dm, mv=tg_), dm=dm, fixed=True, pinned=True))
+            if it["boxes"]:                              # a callout's text starts beside its leader end: centre it
+                q = it["boxes"][0]
+                ddx, ddy = tg_[0] - (q[0] + q[2]) / 2, tg_[1] - (q[1] + q[3]) / 2
+                if math.hypot(ddx, ddy) > 0.3 * th:
+                    _drop(it["d"])
+                    it = materialize(dict(score=0.0, d=None, cand=dict(dm, mv=(tg_[0] + ddx, tg_[1] + ddy)), dm=dm,
+                                          fixed=True, pinned=True))
+            if dm["kind"] in ("h", "v") and it["boxes"]:     # value well off its span: a leader back to the line
+                k_ = 0 if dm["kind"] == "h" else 1
+                p1_, p2_ = T(dm["view"], dm["p1"]), T(dm["view"], dm["p2"])
+                lo_, hi_ = sorted((p1_[k_], p2_[k_]))
+                q = it["boxes"][0]
+                c_ = ((q[0] + q[2]) / 2, (q[1] + q[3]) / 2)
+                if not lo_ - 4 * th <= c_[k_] <= hi_ + 4 * th:
+                    a_ = list(c_); a_[k_] = min(max(c_[k_], lo_), hi_)          # on the dimension line
+                    b_ = list(c_); b_[k_] = q[k_] if c_[k_] > hi_ else q[k_ + 2]   # the value's near end
+                    msp.add_line(tuple(a_), tuple(b_), dxfattribs={"layer": "DIM"})
+                    it["segs"] = it["segs"] + [(tuple(a_), tuple(b_))]
+        else:
+            it = materialize(place(dm, items))
         items.append(it)
         boxes, segs = it["boxes"], it["segs"]
         pts_ = [(b_[0], b_[1]) for b_ in boxes] + [(b_[2], b_[3]) for b_ in boxes] + [p_ for s_ in segs for p_ in s_]
-        if pts_:                                         # what this dimension covers (callout columns go beyond it)
+        if pts_ and not it.get("pinned"):                                         # what this dimension covers (callout columns go beyond it)
             by_view.setdefault(it["cand"]["view"], []).append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_),
                                                                max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
 
@@ -842,6 +1273,8 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     for _ in range(3):
         changed = False
         for i, it in enumerate(items):
+            if it.get("fixed"):                          # ordinate rows stay where they are
+                continue
             others = items[:i] + items[i + 1:]
             now = score_of(it["dm"], it["cand"], it["boxes"], it["segs"], others, arrows=it["arrows"])
             if now <= 0:
@@ -854,13 +1287,18 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         if not changed:
             break
 
-    placed, by_view = [it["cand"] for it in items], {}
+    placed, by_view = [it["cand"] for it in items if it["dm"]["kind"] != "ord"], {}
+    free_ext = []                                        # what labels moved by hand cover (the sheet takes them in)
     tally = {}
     for i, it in enumerate(items):
         score_of(it["dm"], it["cand"], it["boxes"], it["segs"], items[:i], tally, arrows=it["arrows"])   # each clash once
         boxes, segs = it["boxes"], it["segs"]
         pts_ = [(b_[0], b_[1]) for b_ in boxes] + [(b_[2], b_[3]) for b_ in boxes] + [p_ for s_ in segs for p_ in s_]
-        if pts_:                                         # what this dimension covers (text as actually drawn)
+        if pts_ and it.get("pinned"):
+            free_ext.append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_), max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
+            for q in it.get("pinned_boxes", []):
+                free_ext.append(q)
+        elif pts_:                                       # what this dimension covers (text as actually drawn)
             by_view.setdefault(it["cand"]["view"], []).append((min(p_[0] for p_ in pts_), min(p_[1] for p_ in pts_),
                                                                max(p_[0] for p_ in pts_), max(p_[1] for p_ in pts_)))
     QUALITY[part_id] = tally
@@ -924,7 +1362,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     # reaches its far-off centre) and over-estimate text, which left large empty bands on the sheet
     ext = ezdxf.bbox.extents(e for e in msp if e.dxftype() != "DIMENSION")
     ex0, ey0, ex1, ey1 = ext.extmin.x, ext.extmin.y, ext.extmax.x, ext.extmax.y
-    for q in (q for qs in by_view.values() for q in qs):
+    for q in [q for qs in by_view.values() for q in qs] + free_ext:
         ex0, ey0, ex1, ey1 = min(ex0, q[0]), min(ey0, q[1]), max(ex1, q[2]), max(ey1, q[3])
     m = 4 * th
     X0, Y0, X1, Y1 = ex0 - m, ey0 - m - 7 * th, ex1 + m, ey1 + m
@@ -937,8 +1375,18 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     tbw = max(42 * th, max(len(t) for t in lines("1:100")) * 0.72 * th + 2 * th)   # wide enough for its text
     X0 = min(X0, X1 - tbw - 2 * th)          # keep the title block inside the border
     # the scale the sheet is printed at on A3, stated in the title block and kept in the DXF for the PDF plot
+    from s2d.pdfout import PAGE, PAGES
+    page = PAGE
     PS, k_paper = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th)
+    if part.get("_grown"):                   # an enlarged view: the smallest page that prints its text full size
+        want = min(6.0 / th, PAGE_TEXT_MM / th)
+        for pg in PAGES:
+            page = pg
+            PS, k_paper = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th, page=pg)
+            if k_paper >= want * 0.999:
+                break
     doc.header["$USERR1"] = k_paper
+    doc.header["$USERR2"], doc.header["$USERR3"] = page
     doc.header["$INSUNITS"] = {"inch": 1, "foot": 2, "cm": 5, "m": 6}.get(units, 4)
     msp.add_lwpolyline([(X0, Y0), (X1, Y0), (X1, Y1), (X0, Y1)], close=True, dxfattribs={"layer": "BORDER"})
     tx = X1 - tbw
@@ -949,11 +1397,23 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             (tx + th, Y0 + 6 * th - (i + 1) * 1.8 * th), align=TextEntityAlignment.BOTTOM_LEFT)
     doc.saveas(dxf_path)
     DOCS[os.path.abspath(dxf_path)] = doc
+    # where each label is on the sheet, so the web app can tell which one was clicked and where it was put
+    labels = []
+    for it in items:
+        if it["dm"]["kind"] == "ord":
+            labels += [dict(id=i_, text=t_, view=it["dm"]["view"], x=x_, y=y_) for i_, t_, x_, y_ in it.get("labels", [])]
+        elif it["dm"].get("name") and it["boxes"]:
+            q = it["boxes"][0]
+            labels.append(dict(id=it["dm"]["name"], text=_label_text(it["dm"], SCL), view=it["dm"]["view"],
+                               x=(q[0] + q[2]) / 2, y=(q[1] + q[3]) / 2))
+    with open(os.path.join(os.path.dirname(os.path.abspath(dxf_path)), "label_pos.json"), "w", encoding="utf-8") as f_:
+        json.dump(dict(extents=[X0, Y0, X1, Y1], scale=SCL, off={k_: list(o_) for k_, o_ in off.items()},
+                       labels=labels, moved=sorted(moves)), f_, ensure_ascii=False)
 
     if png_path:                       # preview: same plot as the PDF (line weights, dashes, text), fitted
         from s2d.pdfout import sheet_figure
         import matplotlib.pyplot as plt
-        kp = 355.6 / (X1 - X0)
+        kp = 355.6 * page[0] / PAGE[0] / (X1 - X0)     # a bigger page: a bigger preview
         fig = sheet_figure(doc, k=kp, page=((X1 - X0) * kp, (Y1 - Y0) * kp), extents=(X0, Y0, X1, Y1))
         fig.savefig(png_path, dpi=png_dpi, facecolor="white"); plt.close(fig)
     return placed

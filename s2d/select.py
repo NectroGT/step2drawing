@@ -62,15 +62,24 @@ def to_specs(sel):
                         txt += f" {w:g} X 45° CHAM"
                     else:
                         txt += f" CSK Ø{cd:g} X {ca:g}°"
-                dims.append(dict(view=view, kind="dia", c=p2(view, a["center"]), r=a["r"], value=c["value"],
-                                 name=json.dumps(c["key"]), angle=next_angle(view), text=txt))
+                d = dict(view=view, kind="dia", c=p2(view, a["center"]), r=a["r"], value=c["value"],
+                         name=json.dumps(c["key"]), angle=next_angle(view), text=txt)
+                if ax == "z" and c["internal"] and "hi" in a:      # the same size across the hole in the side view
+                    ctr = a["center"]          # (used instead when the plan view is dimensioned by ordinates)
+                    e1 = dict(ctr, y=ctr["y"] - a["r"], z=a["hi"]); e2 = dict(ctr, y=ctr["y"] + a["r"], z=a["hi"])
+                    b1 = dict(e1, z=a["lo"]); b2 = dict(e2, z=a["lo"])     # the same across the bottom face
+                    d["side_alt"] = dict(view="right", kind="h", p1=p2("right", e1), p2=p2("right", e2), side="above",
+                                         text=txt, lo_p1=p2("right", b1), lo_p2=p2("right", b2))
+                dims.append(d)
         elif a["type"] == "ang":
             dims.append(dict(view=a["view"], kind="ang", vertex=a["vertex"], p_line=a["p_line"], p_ref=a["p_ref"],
                              r=a["r"], value=c["value"], name=json.dumps(c["key"]), text=a.get("text")))
         else:  # radius
             view = CIRCLE_VIEW[a["axis"]]
+            n = c.get("n_same", 1)
             dims.append(dict(view=view, kind="rad", c=p2(view, a["center"]), r=a["r"], value=c["value"],
-                             name=json.dumps(c["key"]), angle=a["ang"] if "ang" in a else next_angle(view), text="R<>",
+                             name=json.dumps(c["key"]), angle=a["ang"] if "ang" in a else next_angle(view),
+                             text=(f"{n}X " if n > 1 else "") + "R<>",
                              outside="ang" in a and c["srcs"] <= {"radius_convex"},
                              inside="ang" in a and c["srcs"] <= {"radius_concave"}))
     # the same span measured twice (candidates whose values differ only by rounding) is drawn once
