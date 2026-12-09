@@ -22,14 +22,14 @@ Every part has many possible dimensions (sizes, positions, holes, radii, angles.
 
 | | Score |
 |---|---|
-| Dimensions it draws that a drafter would keep (precision) | about **90%** |
-| Dimensions a drafter wants that it draws (recall) | about **70%** |
-| Overall (F1, the balance of the two) | about **78.5%** |
+| Dimensions it draws that a drafter would keep (precision) | about **84%** |
+| Dimensions a drafter wants that it draws (recall) | about **74.5%** |
+| Overall (F1, the balance of the two) | about **79%** |
 | Sheets that need no changes at all | about **1 in 50** |
 
 In practice: expect to **add a few missing dimensions** to most sheets (it is more likely to leave a dimension out than to add a wrong one), and occasionally remove one. Weakest areas: large plates with many holes and pockets (about 50–60% F1), deep enclosure halves with many cut-outs, very complex parts, and chamfers (it finds nearly all the chamfers a drafter wants, but about 1 in 5 of the chamfers it adds is unnecessary).
 
-These scores come from 52 parts corrected in the web app, each scored by a model that did not see it during training (the model before those corrections scored about 69% F1 on the same parts). The corrections include several hard plates and enclosures, which lower the average but teach the model the most. On the original 35 hand-reviewed parts the first model scored about 83% F1.
+These scores come from 65 parts corrected in the web app, each scored by a model that did not see it during training (the model before those corrections scored about 68% F1 on the same parts). The corrections include several hard plates and enclosures, which lower the average but teach the model the most. On the original 35 hand-reviewed parts the first model scored about 83% F1.
 
 ### How it gets better
 
@@ -41,6 +41,52 @@ Accuracy improves with corrections:
 
 The most useful corrections are parts unlike the ones already corrected, and parts where the drawing was clearly wrong. Leaving a wrong option unticked teaches the model as much as ticking a right one. See [section 5](#5-improving-the-model) for details.
 
+
+## What it does
+
+**Input**
+- Reads STEP files, from a single part up to a full assembly.
+- Splits an assembly into parts and groups identical parts with a count.
+- Takes units from the file; you can override them.
+
+**For each part**
+- Turns the part to its natural orientation, including parts turned in their own plane.
+- Draws four views (front, top, right and isometric) in third-angle projection, with hidden lines.
+- Adds centre marks and centre lines on holes and round features.
+
+**Choosing dimensions**
+- Finds every dimension it could give the part: overall sizes, steps, hole sizes and positions, spacings, bolt circles, radii, pockets, angles, chamfers and hole depths.
+- A trained model picks which ones to draw.
+- Recognises threaded holes from their tap-drill size (M5, M8, M10) and through holes (THRU).
+- Shows counts on repeated features, such as 4X Ø6 THRU, 16X R2 and 8X 10 X 45°.
+- Recognises countersinks and thread-entry chamfers.
+- Notes angled walls and holes in slanted faces.
+
+**Layout**
+- Places dimensions so lines and arrows don't cross the numbers.
+- Spaces the views apart to make room for their dimensions.
+- Dimensions busy plates with ordinates from a datum at the middle. Leader lines run to the feature, and hole sizes move to the side view.
+- Draws a crowded view larger and uses a bigger page (A3 to A2 to A1) so text stays readable.
+- Adds a border and title block with part name, scale, units, tolerance and material.
+
+**Output**
+- A DXF and PNG preview for each part.
+- An assembly drawing with a parts list.
+- A BOM as a CSV file.
+- One combined PDF of all sheets.
+- A ZIP containing everything.
+
+**Web app**
+- Upload a file, make the drawings, preview the sheets and download the results.
+- **Correct:** tick or untick dimensions per part, and the sheet redraws straight away.
+- **Move labels:** click a label, then click empty space.
+- **Change text:** for example "M8 THREAD 20 DEEP".
+- **Add measurements:** two clicks that snap to geometry, horizontal, vertical or straight.
+- **Send a correction:** with your consent, the part and your ticks are saved as training data.
+
+**Training**
+- Retrains the model from saved corrections.
+- Can be trialled without installing it, with the result compared against the current model.
 
 ## Use it in the browser
 
@@ -93,7 +139,7 @@ For each STEP file, in `<output>/<file name>/`:
 
 ## 4. Limits: always review before release
 
-- **Dimensions are chosen by the model** (about 78.5% F1 on parts it never saw, see [How accurate is it?](#how-accurate-is-it)). Check every sheet, then add or delete dimensions in the web app's correction list or in the DXF.
+- **Dimensions are chosen by the model** (about 79% F1 on parts it never saw, see [How accurate is it?](#how-accurate-is-it)). Check every sheet, then add or delete dimensions in the web app's correction list or in the DXF.
 - **Complex parts** (more than 120 candidate dimensions, flagged in `report.json`) need manual cleanup.
 - **Tolerances, material and GD&T** in the title block are placeholders.
 - **Parts at an odd angle** in the file (5° or more) are straightened before drawing. Features at compound angles (not along X, Y or Z once straightened) are not dimensioned.
