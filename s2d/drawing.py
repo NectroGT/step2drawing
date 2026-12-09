@@ -300,9 +300,38 @@ ORDINATE_MAX_GROW = 2.0   # the most a plan view is enlarged for its ordinate la
 ORDINATE_MIN = 30      # edge and hole positions in the plan view from which it is dimensioned by ordinates
 
 
+def snap_points(geoms):
+    """Where a measurement added by hand can start or end: line and curve ends, circle and arc centres."""
+    pts = set()
+    rk = lambda p: (round(p[0], 4), round(p[1], 4))
+    for g in geoms:
+        if g[0] == "line":
+            pts.add(rk(g[1])); pts.add(rk(g[2]))
+        elif g[0] == "circle":
+            c, r = g[1], g[2]
+            pts.add(rk(c))
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):       # the circle's extreme points
+                pts.add(rk((c[0] + dx * r, c[1] + dy * r)))
+        elif g[0] == "poly" and len(g[1]) >= 2:
+            q = g[1]
+            pts.add(rk(q[0])); pts.add(rk(q[-1]))
+            if len(q) >= 5:
+                c = _arc_centre(q[0], q[len(q) // 2], q[-1])
+                if c is not None:
+                    r = math.dist(c, q[0])
+                    if r > 0 and all(abs(math.dist(c, q[i]) - r) < 1e-3 * r + 1e-6 for i in (len(q) // 4, 3 * len(q) // 4)):
+                        pts.add(rk(c))
+                        step = max(math.dist(q[i], q[i + 1]) for i in range(len(q) - 1))
+                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):   # extreme points the arc passes through
+                            e = (c[0] + dx * r, c[1] + dy * r)
+                            if min(math.dist(e, x) for x in q) <= step:
+                                pts.add(rk(e))
+    return sorted(pts)
+
+
 def _covered_by_ordinate(d):
     """A length along the plan view's two directions: the ordinate rows give both its ends already."""
-    if d["kind"] not in ("h", "v"):
+    if d["kind"] not in ("h", "v") or d.get("added"):
         return False
     try:
         key = json.loads(d.get("name") or "null")
@@ -424,6 +453,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     if SCL != 1:
         part = _scaled(part, SCL); shape = part["shape"]; size *= SCL
     th = part.get("_th") or max(2.5, round(size / 28, 1))         # text height (kept when a view is enlarged)
+    # slanted measurements added by hand: drawn beside their own line, outside the layout of the others
+    aligned_ = [d for d in part["dims"] if d["kind"] == "al"]
+    if aligned_:
+        part = dict(part, dims=[d for d in part["dims"] if d["kind"] != "al"])
     gap = 9 * th                               # spacing between views (room for dims)
     sp = 2.6 * th                              # spacing between dimension tiers
 
@@ -1289,6 +1322,32 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
     placed, by_view = [it["cand"] for it in items if it["dm"]["kind"] != "ord"], {}
     free_ext = []                                        # what labels moved by hand cover (the sheet takes them in)
+    al_labels = []
+    for dm in aligned_:
+        v = dm["view"]
+        p1, p2 = T(v, dm["p1"]), T(v, dm["p2"])
+        L_ = math.dist(p1, p2)
+        if L_ < 1e-9:
+            continue
+        nx_, ny_ = -(p2[1] - p1[1]) / L_, (p2[0] - p1[0]) / L_       # left of p1 -> p2
+        cx_, cy_ = bb[v][0] / 2 + bb[v][2] / 2 + off[v][0], bb[v][1] / 2 + bb[v][3] / 2 + off[v][1]
+        mx_, my_ = (p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2
+        dist_ = 2.5 * th if (mx_ - cx_) * nx_ + (my_ - cy_) * ny_ >= 0 else -2.5 * th   # away from the view centre
+        tg_ = target(dm["name"])
+        if tg_:
+            dist_ = (tg_[0] - p1[0]) * nx_ + (tg_[1] - p1[1]) * ny_
+            if abs(dist_) < 0.5 * th:
+                dist_ = 0.5 * th if dist_ >= 0 else -0.5 * th
+        d_ = msp.add_aligned_dim(p1=p1, p2=p2, distance=dist_, text=dm.get("text") or "<>",
+                                 override=dict(ds), dxfattribs={"layer": "DIM"})
+        d_.render()
+        tx_, ty_ = mx_ + nx_ * (dist_ + (0.7 * th if dist_ >= 0 else -0.7 * th)), my_ + ny_ * (dist_ + (0.7 * th if dist_ >= 0 else -0.7 * th))
+        w_ = len(_label_text(dm, SCL)) * 0.62 * th
+        q_ = (min(p1[0], p2[0], tx_ - w_ / 2), min(p1[1], p2[1], ty_ - th), max(p1[0], p2[0], tx_ + w_ / 2), max(p1[1], p2[1], ty_ + th))
+        q_ = (min(q_[0], p1[0] + nx_ * dist_, p2[0] + nx_ * dist_), min(q_[1], p1[1] + ny_ * dist_, p2[1] + ny_ * dist_),
+              max(q_[2], p1[0] + nx_ * dist_, p2[0] + nx_ * dist_), max(q_[3], p1[1] + ny_ * dist_, p2[1] + ny_ * dist_))
+        free_ext.append(q_)
+        al_labels.append(dict(id=dm["name"], text=_label_text(dm, SCL), view=v, x=tx_, y=ty_))
     tally = {}
     for i, it in enumerate(items):
         score_of(it["dm"], it["cand"], it["boxes"], it["segs"], items[:i], tally, arrows=it["arrows"])   # each clash once
@@ -1399,6 +1458,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     DOCS[os.path.abspath(dxf_path)] = doc
     # where each label is on the sheet, so the web app can tell which one was clicked and where it was put
     labels = []
+    labels += al_labels
     for it in items:
         if it["dm"]["kind"] == "ord":
             labels += [dict(id=i_, text=t_, view=it["dm"]["view"], x=x_, y=y_) for i_, t_, x_, y_ in it.get("labels", [])]
@@ -1407,8 +1467,13 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             labels.append(dict(id=it["dm"]["name"], text=_label_text(it["dm"], SCL), view=it["dm"]["view"],
                                x=(q[0] + q[2]) / 2, y=(q[1] + q[3]) / 2))
     with open(os.path.join(os.path.dirname(os.path.abspath(dxf_path)), "label_pos.json"), "w", encoding="utf-8") as f_:
+        raw_ = cache.get("proj_raw") or {}
         json.dump(dict(extents=[X0, Y0, X1, Y1], scale=SCL, off={k_: list(o_) for k_, o_ in off.items()},
-                       labels=labels, moved=sorted(moves)), f_, ensure_ascii=False)
+                       labels=labels, moved=sorted(moves),
+                       views={v_: [bb[v_][0] + off[v_][0], bb[v_][1] + off[v_][1], bb[v_][2] + off[v_][0], bb[v_][3] + off[v_][1]]
+                              for v_ in views if v_ != "iso"},
+                       snaps={v_: snap_points(raw_[v_][0] + raw_[v_][1]) for v_ in views if v_ != "iso" and v_ in raw_}),
+                  f_, ensure_ascii=False)
 
     if png_path:                       # preview: same plot as the PDF (line weights, dashes, text), fitted
         from s2d.pdfout import sheet_figure

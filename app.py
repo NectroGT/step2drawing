@@ -184,8 +184,57 @@ def _redraw_with_moves(out, item, chosen):
     return os.path.join(_part_folder(out, item), "drawing.png")
 
 
-def sheet_click(out, item, chosen, pick, evt: gr.SelectData):
-    """Move a label by hand: the first click on the sheet picks the nearest value, the second puts it there."""
+DIRS = ["Auto", "Horizontal", "Vertical", "Straight between the points"]
+
+
+def _add_click(out, item, chosen, adding, direction, L, x, y, W):
+    """Add-measurement mode: snap the click to the nearest corner, end or centre in the view clicked."""
+    folder = _part_folder(out, item)
+    X0, _, X1, _ = L["extents"]
+    views = L.get("views") or {}
+    if not views:
+        raise gr.Error("This sheet was drawn before measurements could be added: tick or untick a dimension once.")
+    def gap(b):
+        return math.hypot(max(b[0] - x, 0, x - b[2]), max(b[1] - y, 0, y - b[3]))
+    v = min(views, key=lambda k: gap(views[k]))
+    if gap(views[v]) > 0.06 * (X1 - X0):
+        return None, '<div class="s2d-note">Click on a view (front, top or right), at a corner, edge end or hole centre.</div>'
+    if adding[1] and adding[1][0] != v:
+        return None, (f'<div class="s2d-note">The second point must be in the same view as the first '
+                      f'({adding[1][0]} view). Click again.</div>')
+    sc = L["scale"]; ox, oy = L["off"][v]
+    lx, ly = (x - ox) / sc, (y - oy) / sc                          # true size, from the view's origin
+    snaps = (L.get("snaps") or {}).get(v) or []
+    if not snaps:
+        raise gr.Error("No points to measure from in this view.")
+    q = min(snaps, key=lambda p: math.hypot(p[0] - lx, p[1] - ly))
+    if math.hypot(q[0] - lx, q[1] - ly) * sc > 0.04 * (X1 - X0):
+        return None, '<div class="s2d-note">No corner, edge end or hole centre near there. Click closer to one.</div>'
+    if not adding[1]:
+        return [item, [v, q]], (f'<div class="s2d-note">First point set in the {v} view. Now click the second point.</div>')
+    p1 = adding[1][1]; p2 = q
+    dx, dy = abs(p2[0] - p1[0]), abs(p2[1] - p1[1])
+    kind = {"Horizontal": "h", "Vertical": "v", "Straight between the points": "al"}.get(direction)
+    if kind is None:                                              # auto: along the larger difference
+        kind = "h" if dx >= dy else "v"
+    val = dx if kind == "h" else dy if kind == "v" else math.hypot(dx, dy)
+    if val < 1e-6:
+        return [item, None], ('<div class="s2d-note">Those two points are the same distance along that direction '
+                              '(nothing to measure). Pick the first point again.</div>')
+    path = os.path.join(folder, "added.json")
+    try:
+        added = json.load(open(path, encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        added = []
+    n = max([int(a["id"].split(":")[1]) for a in added] or [0]) + 1
+    added.append(dict(id=f"add:{n}", view=v, kind=kind, p1=list(p1), p2=list(p2)))
+    json.dump(added, open(path, "w", encoding="utf-8"))
+    return "done", f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def sheet_click(out, item, chosen, pick, adding, direction, evt: gr.SelectData):
+    """Move a label by hand: the first click on the sheet picks the nearest value, the second puts it there.
+    In add-measurement mode, two clicks pick the points a new measurement runs between."""
     if not out or item is None:
         raise gr.Error("Make drawings first.")
     folder = _part_folder(out, item)
@@ -198,17 +247,26 @@ def sheet_click(out, item, chosen, pick, evt: gr.SelectData):
     X0, Y0, X1, Y1 = L["extents"]
     px, py = evt.index[0], evt.index[1]
     x, y = X0 + px / W * (X1 - X0), Y1 - py / H * (Y1 - Y0)          # sheet coordinates of the click
+    if adding and adding[0] == item:
+        st, msg = _add_click(out, item, chosen, adding, direction, L, x, y, W)
+        if st == "done":
+            png = _redraw_with_moves(out, item, chosen)
+            return (png, f'<div class="s2d-note">Added a measurement of <b>{msg}</b>. Press <b>Add measurement</b> '
+                         'for another; click it on the sheet to move it, change its text or remove it.</div>',
+                    None, True, None)
+        return gr.update(), msg, None, gr.update(), (st if st is not None else adding)
     near = min(L["labels"], key=lambda l: math.hypot(l["x"] - x, l["y"] - y), default=None)
     near_px = near and math.hypot((near["x"] - x) / (X1 - X0) * W, (near["y"] - y) / (Y1 - Y0) * H)
     if not pick or pick[0] != item:                   # first click: which label
         if near is None or near_px > 0.035 * W:
             return gr.update(), ('<div class="s2d-note">Click on a value or callout on the sheet to pick it, then '
-                                 'click where it should go.</div>'), None, gr.update()
+                                 'click where it should go.</div>'), None, gr.update(), None
         return gr.update(), (f'<div class="s2d-note">Picked <b>{html.escape(near["text"])}</b>. Now click where it '
-                             'should go (click it again to cancel).</div>'), [item, near["id"], near["text"]], gr.update()
+                             'should go (click it again to cancel), or type new text for it and press <b>Change '
+                             'text</b>.</div>'), [item, near["id"], near["text"]], gr.update(), None
     _, lid, ltxt = pick
     if near is not None and near["id"] == lid and near_px <= 0.035 * W:
-        return gr.update(), '<div class="s2d-note">Cancelled.</div>', None, gr.update()
+        return gr.update(), '<div class="s2d-note">Cancelled.</div>', None, gr.update(), None
     lab = next((l for l in L["labels"] if l["id"] == lid), None)
     v = lab["view"] if lab else "top"
     ox, oy = L["off"][v]
@@ -221,7 +279,58 @@ def sheet_click(out, item, chosen, pick, evt: gr.SelectData):
     json.dump(moves, open(path, "w", encoding="utf-8"))
     png = _redraw_with_moves(out, item, chosen)
     return png, (f'<div class="s2d-note">Moved <b>{html.escape(ltxt)}</b>. Pick another label to move, or press '
-                 '<b>Update PDFs and ZIP</b>.</div>'), None, True
+                 '<b>Update PDFs and ZIP</b>.</div>'), None, True, None
+
+
+def set_text(out, item, chosen, pick, new):
+    """Change the text of the picked callout ("M8 THREAD 20 DEEP"); empty puts the drawn text back."""
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    if not pick or pick[0] != item:
+        raise gr.Error("First click the label on the sheet whose text should change.")
+    _, lid, ltxt = pick
+    if lid.startswith("ord:"):
+        raise gr.Error("Ordinate values are measured from the part: untick or tick dimensions to change them.")
+    path = os.path.join(_part_folder(out, item), "texts.json")
+    try:
+        texts = json.load(open(path, encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        texts = {}
+    new = (new or "").strip()
+    if new:
+        texts[lid] = new
+    else:
+        texts.pop(lid, None)
+    json.dump(texts, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+    png = _redraw_with_moves(out, item, chosen)
+    msg = (f"Changed <b>{html.escape(ltxt)}</b> to <b>{html.escape(new)}</b>." if new
+           else f"<b>{html.escape(ltxt)}</b> is back to the text the drawing gives it.")
+    return png, f'<div class="s2d-note">{msg}</div>', None, True, ""
+
+
+def start_add(out, item):
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    return [item, None], None, ('<div class="s2d-note">Adding a measurement: click its first point on the sheet (a '
+                                'corner, edge end or hole centre).</div>')
+
+
+def remove_added(out, item, chosen, pick):
+    if not out or item is None:
+        raise gr.Error("Make drawings first.")
+    if not pick or pick[0] != item or not pick[1].startswith("add:"):
+        raise gr.Error("First click, on the sheet, a measurement you added.")
+    folder = _part_folder(out, item)
+    for name, kind in (("added.json", list), ("texts.json", dict), ("moves.json", dict)):
+        path = os.path.join(folder, name)
+        try:
+            data = json.load(open(path, encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            continue
+        data = [a for a in data if a["id"] != pick[1]] if kind is list else {k: v for k, v in data.items() if k != pick[1]}
+        json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+    png = _redraw_with_moves(out, item, chosen)
+    return png, f'<div class="s2d-note">Removed <b>{html.escape(pick[2])}</b>.</div>', None, True
 
 
 def reset_moves(out, item, chosen):
@@ -396,8 +505,21 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
             with gr.Column(scale=7, min_width=320):
                 part_png = gr.Image(label="This part's sheet", type="filepath", interactive=False, height=520)
                 gr.HTML('<div class="s2d-tip">To move a label into empty space: click its value on the sheet, then '
-                        'click where it should go. It stays there through later redraws.</div>')
+                        'click where it should go. It stays there through later redraws. To change the text of a '
+                        'callout (e.g. <b>M8 THREAD 20 DEEP</b>), click it once, type the new text below and press '
+                        '<b>Change text</b>; leave the box empty to put the drawn text back.</div>')
+                with gr.Row(equal_height=True):
+                    text_box = gr.Textbox(show_label=False, placeholder="New text for the picked label", scale=4)
+                    text_btn = gr.Button("Change text", variant="secondary", size="sm", scale=1)
                 reset_btn = gr.Button("Put moved labels back", variant="secondary", size="sm")
+                gr.HTML('<div class="s2d-tip">To add a measurement the list doesn\u2019t offer: press <b>Add '
+                        'measurement</b>, then click its two points on the sheet (corners, edge ends or hole centres, '
+                        'in one view). The value is measured from the part.</div>')
+                with gr.Row(equal_height=True):
+                    dir_radio = gr.Radio(DIRS, value="Auto", show_label=False, scale=4)
+                with gr.Row(equal_height=True):
+                    add_btn = gr.Button("Add measurement", variant="secondary", size="sm")
+                    del_btn = gr.Button("Remove picked measurement", variant="secondary", size="sm")
         consent = gr.Checkbox(label="I agree to this part's 3D geometry and my dimension choice being stored and "
                                     "used to train the model. Don't tick this for confidential parts.", value=False)
         with gr.Row():
@@ -406,6 +528,7 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
         status = gr.HTML()
         dirty = gr.State(False)            # quick redraws not yet in the PDFs and ZIP
         pick = gr.State(None)              # [part, label id, text] picked to move, waiting for where it goes
+        adding = gr.State(None)            # [part, None | [view, first point]] while adding a measurement
     gr.HTML(padding=False, value='<div class="s2d-footer">Dimensions are picked by a gradient-boosted model trained on reviewed '
             'real parts and synthetic parts. Always check a drawing before manufacturing.</div>')
     btn.click(run, [inp, units], [out_files, gallery, summary, out_state, editor, part_dd, cand_box, part_png, cand_note],
@@ -417,8 +540,13 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
     cand_box.input(redraw, [out_state, part_dd, cand_box], [part_png, status, dirty], trigger_mode="always_last",
                    show_progress="minimal", concurrency_limit=2)
     update_btn.click(rebuild, [out_state, dirty], pdf_outs)
-    part_png.select(sheet_click, [out_state, part_dd, cand_box, pick], [part_png, status, pick, dirty],
+    part_png.select(sheet_click, [out_state, part_dd, cand_box, pick, adding, dir_radio],
+                    [part_png, status, pick, dirty, adding],
                     show_progress="minimal", concurrency_limit=2)
+    text_btn.click(set_text, [out_state, part_dd, cand_box, pick, text_box], [part_png, status, pick, dirty, text_box])
+    text_box.submit(set_text, [out_state, part_dd, cand_box, pick, text_box], [part_png, status, pick, dirty, text_box])
+    add_btn.click(start_add, [out_state, part_dd], [adding, pick, status])
+    del_btn.click(remove_added, [out_state, part_dd, cand_box, pick], [part_png, status, pick, dirty])
     reset_btn.click(reset_moves, [out_state, part_dd, cand_box], [part_png, status, pick, dirty])
     send_btn.click(send, [out_state, part_dd, cand_box, consent], [status]).success(
         rebuild, [out_state, dirty], [out_files, gallery, gr.State(), dirty], show_progress="hidden")

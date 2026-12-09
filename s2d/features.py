@@ -65,6 +65,7 @@ def extract(shape):
     bmax = {"x": bb.xmax, "y": bb.ymax, "z": bb.zmax}
 
     cyl = {}            # (axis, c1, c2, dia) -> info
+    tilted_raw = []     # round holes up to 30 deg off an axis: only a size callout, at the open end
     levels = {a: set() for a in AX}
     floors = []
     for f in comp.Faces():
@@ -85,6 +86,13 @@ def extract(shape):
             c = BRepAdaptor_Surface(f.wrapped).Cylinder()   # handles trimmed surfaces too
             d = c.Axis().Direction(); a = axis_of((d.X(), d.Y(), d.Z()))
             if not a:
+                dv = (d.X(), d.Y(), d.Z()); i = max(range(3), key=lambda k: abs(dv[k]))
+                umin, umax, vmin, vmax = BRepTools.UVBounds_s(f.wrapped)
+                if abs(dv[i]) > math.cos(math.radians(30)) and umax - umin > 2 * math.pi - 1e-3:
+                    loc = c.Axis().Location()           # a round hole a little off the axes (in a slanted face)
+                    ends = [tuple((loc.X(), loc.Y(), loc.Z())[k] + v * dv[k] for k in range(3)) for v in (vmin, vmax)]
+                    tilted_raw.append(dict(f=f, axis=AX[i], dia=rv(2 * c.Radius()), ends=ends, length=vmax - vmin,
+                                           uv=((umin + umax) / 2, (vmin + vmax) / 2)))
                 continue
             loc = c.Axis().Location(); L = {"x": loc.X(), "y": loc.Y(), "z": loc.Z()}
             o = [k for k in AX if k != a]
@@ -164,7 +172,27 @@ def extract(shape):
             fl["depth"] = far
     for fl in floors:
         fl.pop("face", None)
-    F = dict(solids=len(solids), bmin=bmin, bmax=bmax, floors=floors,
+    tilted = []
+    for t in tilted_raw:
+        f = t.pop("f")
+        P, nn = surf_point_normal(f, *t.pop("uv"))
+        mouth = None
+        for e, other in ((t["ends"][0], t["ends"][1]), (t["ends"][1], t["ends"][0])):
+            u = [e[k] - other[k] for k in range(3)]; L_ = math.sqrt(sum(x * x for x in u)) or 1.0
+            q = gp_Pnt(*(e[k] + 0.05 * u[k] / L_ for k in range(3)))
+            if BRepClass3d_SolidClassifier(comp.wrapped, q, 1e-6).State() == TopAbs_OUT:
+                mouth = e; break
+        if mouth is None:
+            continue
+        r = t["dia"] / 2                       # inside if the surface normal points towards the axis
+        ax_u = [t["ends"][1][k] - t["ends"][0][k] for k in range(3)]; L_ = math.sqrt(sum(x * x for x in ax_u)) or 1.0
+        ax_u = [x / L_ for x in ax_u]
+        w = [P[AX[k]] - t["ends"][0][k] for k in range(3)]; s_ = sum(w[k] * ax_u[k] for k in range(3))
+        radial = [w[k] - s_ * ax_u[k] for k in range(3)]
+        if sum(radial[k] * nn[AX[k]] for k in range(3)) >= 0:
+            continue                           # a tilted boss, not a hole
+        tilted.append(dict(axis=t["axis"], dia=t["dia"], length=t["length"], mouth=dict(zip(AX, mouth)), r=r))
+    F = dict(solids=len(solids), bmin=bmin, bmax=bmax, floors=floors, tilted=tilted,
              ext={a: bmax[a] - bmin[a] for a in AX}, cyl=list(cyl.values()),
              holes={k: v for k, v in hg.items()}, levels={a: sorted(v) for a, v in levels.items()})
     try:                                   # angled walls + countersinks
@@ -356,6 +384,14 @@ def candidates(F):
                 md = dict(zip(AX, g["mid_dir"]))
                 anc_r["ang"] = math.degrees(math.atan2(md[view[1]], md[view[0]]))
             add(("rad", rv(g["dia"] / 2)), "radius_concave" if g["internal"] else "radius_convex", anc_r)
+    # round holes in slanted faces: size only (the model never saw these: shown when ticked)
+    tg = collections.defaultdict(list)
+    for t in F.get("tilted", []):
+        tg[(t["axis"], t["dia"])].append(t)
+    for (a, d), ts in tg.items():
+        ts.sort(key=lambda t: tuple(t["mouth"][k] for k in AX))
+        add(("dia", d), "tilted_hole", dict(type="dia", axis=a, center=ts[0]["mouth"], r=d / 2),
+            count=len(ts), internal=True, cyl_len=ts[0]["length"])
     # how many arcs of the same kind share each radius ("4X R20"); not a model feature. Arcs are grouped by
     # direction, concave or convex, relief (more than a half circle) or plain corner, and depth, so the small
     # blends where a relief meets a slot wall are not counted with the reliefs. The callout points at the

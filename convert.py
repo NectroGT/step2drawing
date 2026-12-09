@@ -191,7 +191,7 @@ SRC_NAME = {"overall": "overall size", "level_gap": "step", "level_pos": "step p
             "bolt_circle": "bolt circle", "angle": "angle", "angle_incl": "angled wall", "incl_corner": "angled-wall corner",
             "arc_gap": "arc step", "arc_pos": "arc position", "arc_pitch": "arc spacing", "pocket_size": "pocket size",
             "pocket_pos": "pocket position", "hole_depth": "hole depth",
-            "arc_ctr": "arc centre position", "chamfer": "chamfer"}
+            "arc_ctr": "arc centre position", "chamfer": "chamfer", "tilted_hole": "hole in slanted face"}
 
 
 def cand_label(c):
@@ -303,6 +303,32 @@ def draw_part(solid, name, unit, M, folder, keep_keys=None, oriented=False, prev
         part["moves"] = json.load(open(os.path.join(folder, "moves.json"), encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         pass
+    try:                                              # measurements added by hand in the web app (see app.py)
+        added = json.load(open(os.path.join(folder, "added.json"), encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        added = []
+    for ad in added:
+        p1, p2 = tuple(ad["p1"]), tuple(ad["p2"])
+        k = ad["kind"]
+        val = abs(p2[0] - p1[0]) if k == "h" else abs(p2[1] - p1[1]) if k == "v" else math.dist(p1, p2)
+        if val < 1e-6:
+            continue
+        d = dict(view=ad["view"], kind=k, p1=p1, p2=p2, value=val, name=ad["id"], added=True)
+        if k in ("h", "v"):
+            d["side"] = "below" if k == "h" else "right"
+            d["tier"] = 1 + max([x.get("tier", 0) for x in dims if x.get("view") == d["view"] and x.get("side") == d["side"]
+                                 and x["kind"] in ("h", "v")] or [0])
+        dims.append(d)
+    try:                                              # callout text typed in the web app: "M8 THREAD 20 DEEP"
+        texts = json.load(open(os.path.join(folder, "texts.json"), encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        texts = {}
+    for d in dims:
+        t = texts.get(d.get("name"))
+        if t:
+            d["text"] = t.replace("<>", "")
+            if d.get("side_alt"):
+                d["side_alt"] = dict(d["side_alt"], text=d["text"])
     # an upright turned part's side view is its front view again: leave it out (as turned parts are drawn)
     on_right = any(x.get("view") == "right" for x in dims + part["centers"] + axes)
     if turned_axis(solid) == "z" and not on_right:
