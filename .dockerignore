@@ -1,0 +1,16 @@
+.git
+**/__pycache__
+**/*.pyc
+.venv
+# corrections hold customers' part geometry: they live in the server's /data volume, not the image
+feedback
+tools/cadmpeg
+training_runs
+drawings
+drawings_out
+*.stp
+*.step
+*.STEP
+*.STP
+*.zip
+deploy/.env

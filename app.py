@@ -542,7 +542,8 @@ HERO = """
 </div>
 """
 
-with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
+# uploaded files are deleted after 6 hours (checked hourly), so a long-running server doesn't fill its disk
+with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing", delete_cache=(3600, 6 * 3600)) as demo:
     gr.HTML(HERO.replace("__LOGO__", LOGO), padding=False, elem_classes="s2d-hero-wrap")
     with gr.Row(equal_height=False):
         with gr.Column(scale=5, min_width=320):
@@ -624,4 +625,4 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
         rebuild, [out_state, dirty], [out_files, gallery, gr.State(), dirty], show_progress="hidden")
 
 if __name__ == "__main__":
-    demo.queue(max_size=20).launch(theme=THEME, css=CSS, head=THEME_JS, favicon_path=os.path.join(HERE, "assets", "favicon.png"))
+    demo.queue(max_size=20).launch(theme=THEME, css=CSS, head=THEME_JS, max_file_size=f"{MAX_MB}mb", favicon_path=os.path.join(HERE, "assets", "favicon.png"))

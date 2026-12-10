@@ -16,3 +16,4 @@ models/selector_feedback.joblib
 .DS_Store
 # cadmpeg converter (NX .prt reader): downloaded by tools/install_cadmpeg.py, too big for git
 tools/cadmpeg/
+deploy/.env

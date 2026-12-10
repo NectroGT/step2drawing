@@ -96,6 +96,8 @@ Open the web app, upload a `.stp` / `.step` file, and download the PDF drawings 
 
 The first time an NX `.prt` file is opened, the app downloads cadmpeg 0.7.2 (about 90 MB) into `tools/cadmpeg/` and checks it against the release's published SHA-256. It is too large to keep in git. To fetch it ahead of time, run `python tools/install_cadmpeg.py`, or set `CADMPEG` to a copy installed elsewhere.
 
+To host it on a company server for everyone, with HTTPS and a public page on GitHub Pages that shows the app, see [deploy/README.md](deploy/README.md). It runs in Docker.
+
 ## 1. Install (once)
 
 1. **Install Python 3.10–3.13.** On Windows, get it from python.org and tick **"Add python.exe to PATH"** during setup.

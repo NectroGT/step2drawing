@@ -1,0 +1,14 @@
+{$DOMAIN} {
+	encode gzip
+	request_body {
+		max_size 60MB
+	}
+	reverse_proxy app:7860 {
+		# drawings of large assemblies take minutes; progress streams over a long-lived connection
+		flush_interval -1
+		transport http {
+			read_timeout 15m
+			write_timeout 15m
+		}
+	}
+}
