@@ -8,7 +8,7 @@ import math
 import cadquery as cq
 import ezdxf
 from ezdxf.enums import TextEntityAlignment
-from .drawing import project, edge_geom, gkey, bbox2d
+from .drawing import project, edge_geom, gkey, bbox2d, _view_box
 
 ISO_D = (1 / math.sqrt(3), -1 / math.sqrt(3), 1 / math.sqrt(3))
 ISO_X = (1 / math.sqrt(2), 1 / math.sqrt(2), 0.0)
@@ -38,9 +38,18 @@ def make_assembly_drawing(items, dxf_path, png_path=None, title="ASSEMBLY", unit
     views = {}
     for v in ("front", "top", "right", "iso"):
         vis, _ = project(comp, v)                       # assembly views: visible lines only
+        box = _view_box(comp, v)
+        xs = [edge_geom(e, box) for e in vis]
+        if None in xs:                                  # broken outline curves (see edge_geom): the mesh method
+            vis, _ = project(comp, v, fast=True)
+            xs = [edge_geom(e, box) for e in vis]
+            from OCP.BRepTools import BRepTools
+            BRepTools.Clean_s(comp.wrapped)             # its mesh would make later bounding boxes too big
         g, seen = [], set()
-        for e in vis:
-            x = edge_geom(e); k = gkey(x)
+        for x in xs:
+            if x is None:
+                continue
+            k = gkey(x)
             if k not in seen:
                 seen.add(k); g.append(x)
         views[v] = g

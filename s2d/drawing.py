@@ -129,8 +129,26 @@ def project(shape, view, fast=None):
     return vis, hid
 
 
-def edge_geom(e):
-    """Return ('circle', c, r) / ('line', p1, p2) / ('poly', pts) in 2D."""
+def _view_box(shape, view):
+    """The rectangle a view of the shape fills (its box's corners projected), with a little room: no edge of
+    the view can lie outside it."""
+    import itertools
+    bb = shape.BoundingBox()
+    d, x = VIEWS[view]
+    dn = math.sqrt(sum(c * c for c in d)); xn = math.sqrt(sum(c * c for c in x))
+    d = [c / dn for c in d]; x = [c / xn for c in x]
+    y = [d[1] * x[2] - d[2] * x[1], d[2] * x[0] - d[0] * x[2], d[0] * x[1] - d[1] * x[0]]
+    pts = [(sum(a * b for a, b in zip(c, x)), sum(a * b for a, b in zip(c, y)))
+           for c in itertools.product((bb.xmin, bb.xmax), (bb.ymin, bb.ymax), (bb.zmin, bb.zmax))]
+    m = 0.01 * max(bb.xlen, bb.ylen, bb.zlen) + 1e-6
+    return (min(p[0] for p in pts) - m, min(p[1] for p in pts) - m, max(p[0] for p in pts) + m, max(p[1] for p in pts) + m)
+
+
+def edge_geom(e, box=None):
+    """Return ('circle', c, r) / ('line', p1, p2) / ('poly', pts) in 2D.
+    box: the rectangle the view fills (_view_box); no point of it lies outside. Exact hidden-line removal now
+    and then returns a spline outline that swings far off the part between two good end points (metres away
+    on a 150 mm part): such an edge gives None, and the view is drawn again by the mesh method."""
     gt = e.geomType()
     if gt == "LINE":
         a, b = e.startPoint(), e.endPoint()
@@ -142,7 +160,10 @@ def edge_geom(e):
     c = BRepAdaptor_Curve(e.wrapped)
     u0, u1 = c.FirstParameter(), c.LastParameter()
     pts = [c.Value(u0 + (u1 - u0) * i / n) for i in range(n + 1)]
-    return ("poly", [(p.X(), p.Y()) for p in pts])
+    pts = [(p.X(), p.Y()) for p in pts]
+    if box and any(not (box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]) for p in pts):
+        return None
+    return ("poly", pts)
 
 
 def _chain(geoms):
@@ -196,23 +217,34 @@ def _projected(shape):
         return hit[1]
     proj = {}
     fast = len(shape.Faces()) > 1500 or _stacked_rings(shape)
+    used_mesh = False
     for v in VIEWS:
+        lim = _view_box(shape, v)
         t0 = time.time()
         vis, hid = project(shape, v, fast=fast)
         slow = not fast and time.time() - t0 > SLOW_VIEW_SEC
+        vgs, hgs = [edge_geom(e, lim) for e in vis], [edge_geom(e, lim) for e in hid]
+        mesh = fast
+        if not fast and (None in vgs or None in hgs):   # broken outline curves: this view by the mesh method
+            vis, hid = project(shape, v, fast=True); mesh = True
+            vgs, hgs = [edge_geom(e, lim) for e in vis], [edge_geom(e, lim) for e in hid]
         vg, seen = [], set()
-        for g in map(edge_geom, vis):
-            gk = gkey(g)
-            if gk not in seen:
+        for g in vgs:
+            gk = g and gkey(g)
+            if g is not None and gk not in seen:
                 seen.add(gk); vg.append(g)
         hg = []
-        for g in map(edge_geom, hid):   # drop hidden edges duplicated or covered by visible ones
-            gk = gkey(g)
-            if gk not in seen:
+        for g in hgs:                   # drop hidden edges duplicated or covered by visible ones
+            gk = g and gkey(g)
+            if g is not None and gk not in seen:
                 seen.add(gk); hg.append(g)
-        proj[v] = (vg, _chain(hg) if fast else hg)
+        proj[v] = (vg, _chain(hg) if mesh else hg)
+        used_mesh = used_mesh or mesh
         if slow:            # shapes no rule predicts (e.g. a true helix thread): the mesh method for the rest
             fast = True
+    if used_mesh:       # a mesh left on the shape makes its bounding box the mesh's (a little too big): drop it
+        from OCP.BRepTools import BRepTools
+        BRepTools.Clean_s(shape.wrapped)
     if len(_PROJ) > 32:
         _PROJ.clear()
     _PROJ[key] = (shape, proj)
