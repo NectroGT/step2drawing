@@ -452,7 +452,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     shape0 = shape
     if SCL != 1:
         part = _scaled(part, SCL); shape = part["shape"]; size *= SCL
-    th = part.get("_th") or max(2.5, round(size / 28, 1))         # text height (kept when a view is enlarged)
+    # text height (kept when a view is enlarged): worked out in mm, then put in the file's units, so an inch
+    # part doesn't get 2.5-inch text and views shrunk to fit it
+    um = {"inch": 25.4, "cm": 10.0, "m": 1000.0, "foot": 304.8}.get(part.get("units", "mm"), 1.0)
+    th = part.get("_th") or max(2.5, round(size * um / 28, 1)) / um
     # slanted measurements added by hand: drawn beside their own line, outside the layout of the others
     aligned_ = [d for d in part["dims"] if d["kind"] == "al"]
     if aligned_:
@@ -1444,6 +1447,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             PS, k_paper = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th, page=pg)
             if k_paper >= want * 0.999:
                 break
+    elif PS < 1:                             # too big for A3 at full size: an A2 page if it fits there at 1:1
+        PS2, k2 = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th, page=PAGES[1])
+        if PS2 >= 1:
+            page, PS, k_paper = PAGES[1], PS2, k2
     doc.header["$USERR1"] = k_paper
     doc.header["$USERR2"], doc.header["$USERR3"] = page
     doc.header["$INSUNITS"] = {"inch": 1, "foot": 2, "cm": 5, "m": 6}.get(units, 4)
