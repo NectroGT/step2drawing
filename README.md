@@ -47,6 +47,7 @@ The most useful corrections are parts unlike the ones already corrected, and par
 **Input**
 - Reads STEP files, from a single part up to a full assembly.
 - Reads Siemens NX `.prt` parts too, by converting them to STEP with the open-source [cadmpeg](https://github.com/cadmpeg/cadmpeg) converter. Its NX support is new, so compare an important part with NX; if the converter reports geometry it couldn't rebuild, the app warns you. Creo `.prt` files can't be read: export STEP from Creo.
+- Reads IGES (`.igs` / `.iges`) too. Solids are used as they are; a file that holds only surfaces has them stitched into a closed solid, and cylinders and cones that IGES stores as general surfaces are turned back into true ones so holes are still found. The file's unit (inch or mm) is kept. If the surfaces leave gaps the app says so: export a solid, or STEP.
 - Splits an assembly into parts and groups identical parts with a count.
 - Takes units from the file; you can override them.
 

@@ -58,10 +58,10 @@ EMPTY = ('<div class="s2d-empty"><div class="s2d-empty-icon">⌗</div>'
 
 def run(step_file, units):
     if step_file is None:
-        raise gr.Error("Upload a .stp / .step file or an NX .prt file first.")
+        raise gr.Error("Upload a .stp / .step, .igs / .iges or NX .prt file first.")
     path = step_file if isinstance(step_file, str) else step_file.name
     if not path.lower().endswith((".stp", ".step") + NATIVE):
-        raise gr.Error("That isn't a STEP file (.stp / .step) or an NX part (.prt).")
+        raise gr.Error("That isn't a STEP file (.stp / .step), an IGES file (.igs / .iges) or an NX part (.prt).")
     if os.path.getsize(path) > MAX_MB * 1024 * 1024:
         raise gr.Error(f"File is larger than {MAX_MB} MB.")
 
@@ -87,7 +87,7 @@ def run(step_file, units):
 
     files, previews = _outputs(out, r, render_assembly=True)
     for w in r["warnings"]:
-        if w.startswith("The NX file"):
+        if w.startswith(("The NX file", "The IGES file")) or "IGES file have" in w:
             gr.Warning(w, duration=None)
     summary = _summary_html(r)
     _CACHE[key] = (files, previews, summary, out)
@@ -498,7 +498,7 @@ footer { display: none !important; }
 HERO = """
 <div class="s2d-hero">
   <div class="s2d-brand"><img src="__LOGO__" alt="ConnectIQ logo"><h1>ConnectIQ 3D <span>→</span> Engineering Drawing</h1></div>
-  <p>Upload a <code>.stp</code> / <code>.step</code> part or assembly, or a Siemens NX <code>.prt</code> part,
+  <p>Upload a <code>.stp</code> / <code>.step</code> part or assembly, an IGES <code>.igs</code> file, or a Siemens NX <code>.prt</code> part,
   and get a dimensioned drawing set back,
   as PDF and editable DXF.</p>
   <div class="s2d-chips">
@@ -513,7 +513,7 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
     with gr.Row(equal_height=False):
         with gr.Column(scale=5, min_width=320):
             with gr.Group():
-                inp = gr.File(label="STEP file or NX part (.prt)", file_types=[".stp", ".step", ".prt"], height=170)
+                inp = gr.File(label="STEP, IGES or NX part (.prt)", file_types=[".stp", ".step", ".igs", ".iges", ".prt"], height=170)
                 units = gr.Dropdown(UNIT_CHOICES, value="From file", label="Units",
                                     info="Override only if the file declares the wrong units.")
             btn = gr.Button("Make drawings", variant="primary", size="lg")

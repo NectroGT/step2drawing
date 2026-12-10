@@ -3,6 +3,7 @@
 
     python convert.py part.stp [more.stp ...] [-o output_folder] [--units inch|mm] [--model models/x.joblib]
     python convert.py part.prt          # Siemens NX part, converted to STEP with cadmpeg first
+    python convert.py part.igs          # IGES, converted to STEP first (surface-only files are stitched into solids)
 
 For each STEP file this writes, in <output>/<file name>/:
     <name>_drawings.pdf     A3 drawing package: assembly sheet (if any) + one sheet per unique part
@@ -21,7 +22,7 @@ sys.path.insert(0, HERE)
 import numpy as np, joblib
 import cadquery as cq
 from s2d.stepread import read_parts
-from s2d.native import NATIVE, prt_to_step
+from s2d.native import NATIVE, to_step
 from s2d.features import extract, candidates, feature_rows, thread_of
 from s2d.orient import orient, turned_axis
 from s2d.select import to_specs, hole_centers, drop_redundant
@@ -460,10 +461,10 @@ def convert(path, out_root, M, units=None):
     stem = safe(os.path.splitext(os.path.basename(path))[0])
     out = os.path.join(out_root, stem); os.makedirs(os.path.join(out, "parts"), exist_ok=True)
     notes = []
-    if path.lower().endswith(NATIVE):      # NX .prt: turn it into STEP first
+    if path.lower().endswith(NATIVE):      # NX .prt, IGES: turn it into STEP first
         tmp = tempfile.mkdtemp(prefix="prt2step_")
         try:
-            step, notes = prt_to_step(path, tmp)
+            step, notes = to_step(path, tmp)
             named, unit = read_parts(step, units)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -521,7 +522,7 @@ def convert(path, out_root, M, units=None):
 
 def main():
     ap = argparse.ArgumentParser(description="STEP file -> engineering drawings (DXF + PDF)")
-    ap.add_argument("files", nargs="+", help=".stp / .step files, or Siemens NX .prt files")
+    ap.add_argument("files", nargs="+", help=".stp / .step files, IGES .igs / .iges files, or Siemens NX .prt files")
     ap.add_argument("-o", "--out", default="drawings_out", help="output folder (default: drawings_out)")
     ap.add_argument("--units", choices=["mm", "inch", "cm", "m"], help="override the units declared in the file")
     ap.add_argument("--model", default=os.path.join(HERE, "models", "selector_combined.joblib"))
