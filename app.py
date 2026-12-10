@@ -239,6 +239,26 @@ def _add_click(out, item, chosen, adding, direction, L, x, y, W):
     return "done", f"{val:.2f}".rstrip("0").rstrip(".")
 
 
+def _log_move(folder, L, lid, lab, to):
+    """For learning label placement: where the layout had put a label, what else it tried, and where the person
+    moved it. The layout's own position is kept from the first move; later moves only update where it went."""
+    path = os.path.join(folder, "move_log.json")
+    try:
+        log = json.load(open(path, encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        log = {}
+    if lid not in log:
+        frm = None
+        if lab and lab["view"] in L["off"]:
+            ox, oy = L["off"][lab["view"]]
+            frm = [(lab["x"] - ox) / L["scale"], (lab["y"] - oy) / L["scale"]]
+        log[lid] = dict(text=lab["text"] if lab else None, view=to[0], layout_at=frm,
+                        tried=(L.get("tried") or {}).get(lid))
+    log[lid]["moved_to"] = to[1:]
+    log[lid]["moves"] = log[lid].get("moves", 0) + 1
+    json.dump(log, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+
+
 def sheet_click(out, item, chosen, pick, adding, direction, evt: gr.SelectData):
     """Move a label by hand: the first click on the sheet picks the nearest value, the second puts it there.
     In add-measurement mode, two clicks pick the points a new measurement runs between."""
@@ -284,6 +304,7 @@ def sheet_click(out, item, chosen, pick, adding, direction, evt: gr.SelectData):
         moves = {}
     moves[lid] = [v, (x - ox) / L["scale"], (y - oy) / L["scale"]]   # true size, from the view's origin
     json.dump(moves, open(path, "w", encoding="utf-8"))
+    _log_move(folder, L, lid, lab, moves[lid])
     png = _redraw_with_moves(out, item, chosen)
     return png, (f'<div class="s2d-note">Moved <b>{html.escape(ltxt)}</b>. Pick another label to move, or press '
                  '<b>Update PDFs and ZIP</b>.</div>'), None, True, None
@@ -328,7 +349,7 @@ def remove_added(out, item, chosen, pick):
     if not pick or pick[0] != item or not pick[1].startswith("add:"):
         raise gr.Error("First click, on the sheet, a measurement you added.")
     folder = _part_folder(out, item)
-    for name, kind in (("added.json", list), ("texts.json", dict), ("moves.json", dict)):
+    for name, kind in (("added.json", list), ("texts.json", dict), ("moves.json", dict), ("move_log.json", dict)):
         path = os.path.join(folder, name)
         try:
             data = json.load(open(path, encoding="utf-8"))
@@ -347,6 +368,9 @@ def reset_moves(out, item, chosen):
     if not os.path.exists(path):
         return gr.update(), '<div class="s2d-note">No labels on this sheet have been moved.</div>', None, gr.update()
     os.remove(path)
+    log = os.path.join(_part_folder(out, item), "move_log.json")
+    if os.path.exists(log):
+        os.remove(log)
     return (_redraw_with_moves(out, item, chosen),
             '<div class="s2d-note">Every label on this sheet is back where the layout puts it.</div>', None, True)
 
@@ -373,8 +397,14 @@ def send(out, item, chosen, consent):
         raise gr.Error("Tick at least one dimension.")
     fid, added, removed = save_correction(out, item, [json.loads(k) for k in chosen])
     n = len(list_corrections())
+    try:
+        moved = len(json.load(open(os.path.join(_part_folder(out, item), "move_log.json"), encoding="utf-8")))
+    except (FileNotFoundError, ValueError):
+        moved = 0
+    pos = f", {moved} label{'s' if moved != 1 else ''} moved" if moved else ""
     return (f'<div class="s2d-note">Thanks. Correction saved ({added} added, {removed} removed compared with the '
-            f'model). {n} corrected part{"s" if n != 1 else ""} waiting for the next training run.</div>')
+            f'model{pos}). Label positions are saved too, for teaching the layout. '
+            f'{n} corrected part{"s" if n != 1 else ""} waiting for the next training run.</div>')
 
 
 THEME = gr.themes.Soft(

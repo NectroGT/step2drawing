@@ -180,6 +180,8 @@ def _chain(geoms):
 _PROJ = {}
 SLOW_VIEW_SEC = 4.0     # an exact view slower than this: draw the part's other views the fast way
 PAGE_TEXT_MM = 3.0    # printed text height an enlarged sheet keeps (page grows A3 -> A2 -> A1 for it)
+# what describes a label position the layout tries (kept in label_pos.json, for learning placement later)
+LAYOUT_KEYS = ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push", "r")
 CALLOUT_TEXT = 0.8    # leader callout text height, as a fraction of the dimension text height
 
 
@@ -1071,10 +1073,21 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             it["d"], it["boxes"], it["segs"], it["arrows"] = render(it["cand"])
         return it
 
+    tried_log = {}     # dimension -> the label positions tried and which won: training data for placement
+
+    def log_try(dm, cand, boxes, score, tried):
+        if not boxes:
+            return
+        q = boxes[0]; o = off[cand["view"]]
+        at = [((q[0] + q[2]) / 2 - o[0]) / SCL, ((q[1] + q[3]) / 2 - o[1]) / SCL]   # true size, from the view's origin
+        how = json.loads(json.dumps({k: cand[k] for k in LAYOUT_KEYS if cand.get(k) is not None}, default=float))
+        tried.append(dict(at=[float(at[0]), float(at[1])], score=round(float(score), 3), **how))
+
     def place(dm, others):
         """Try the dimension's positions against what is drawn already; keep the one that clashes least."""
         best = None
         ctx = gather(others)
+        tried = []
         for cand in variants(dm):
             o = off[cand["view"]]
             k = gkey(cand) + (repr(o) if cand.get("loc") else "")     # a set location is in sheet coordinates
@@ -1086,6 +1099,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 d = None
                 boxes, segs, arrows = moved(g, o)
             score = score_of(dm, cand, boxes, segs, others, arrows=arrows, ctx=ctx)
+            log_try(dm, cand, boxes, score, tried)
             if _DEBUG:
                 print("  ", cand["name"], {k: cand.get(k) for k in ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push") if cand.get(k) is not None}, round(score, 1))
             if best is None or score < best["score"]:
@@ -1096,6 +1110,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 _drop(d)
             if score == 0:
                 break
+        if dm.get("name") and best is not None:
+            win = [i for i, t in enumerate(tried) if t["score"] == round(float(best["score"]), 3)]
+            tried_log[dm["name"]] = dict(view=dm["view"], kind=dm["kind"], tried=tried, chosen=win[0] if win else None,
+                                         stopped_early=best["score"] == 0)
         return best
 
     def ordinates(v):
@@ -1478,8 +1496,8 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                                x=(q[0] + q[2]) / 2, y=(q[1] + q[3]) / 2))
     with open(os.path.join(os.path.dirname(os.path.abspath(dxf_path)), "label_pos.json"), "w", encoding="utf-8") as f_:
         raw_ = cache.get("proj_raw") or {}
-        json.dump(dict(extents=[X0, Y0, X1, Y1], scale=SCL, off={k_: list(o_) for k_, o_ in off.items()},
-                       labels=labels, moved=sorted(moves),
+        json.dump(dict(extents=[X0, Y0, X1, Y1], scale=SCL, text_h=th, off={k_: list(o_) for k_, o_ in off.items()},
+                       labels=labels, moved=sorted(moves), tried=tried_log,
                        views={v_: [bb[v_][0] + off[v_][0], bb[v_][1] + off[v_][1], bb[v_][2] + off[v_][0], bb[v_][3] + off[v_][1]]
                               for v_ in views if v_ != "iso"},
                        snaps={v_: snap_points(raw_[v_][0] + raw_[v_][1]) for v_ in views if v_ != "iso" and v_ in raw_}),
