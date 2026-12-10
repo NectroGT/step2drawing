@@ -2,6 +2,7 @@
 """STEP -> engineering drawings.
 
     python convert.py part.stp [more.stp ...] [-o output_folder] [--units inch|mm] [--model models/x.joblib]
+    python convert.py part.prt          # Siemens NX part, converted to STEP with cadmpeg first
 
 For each STEP file this writes, in <output>/<file name>/:
     <name>_drawings.pdf     A3 drawing package: assembly sheet (if any) + one sheet per unique part
@@ -12,7 +13,7 @@ For each STEP file this writes, in <output>/<file name>/:
     bom.csv                 parts list
     report.json             what was found, chosen and skipped
 """
-import argparse, collections, csv, json, math, os, re, sys, time, warnings
+import argparse, collections, csv, json, math, os, re, shutil, sys, tempfile, time, warnings
 warnings.filterwarnings("ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -20,6 +21,7 @@ sys.path.insert(0, HERE)
 import numpy as np, joblib
 import cadquery as cq
 from s2d.stepread import read_parts
+from s2d.native import NATIVE, prt_to_step
 from s2d.features import extract, candidates, feature_rows, thread_of
 from s2d.orient import orient, turned_axis
 from s2d.select import to_specs, hole_centers, drop_redundant
@@ -457,10 +459,19 @@ def convert(path, out_root, M, units=None):
     t0 = time.time()
     stem = safe(os.path.splitext(os.path.basename(path))[0])
     out = os.path.join(out_root, stem); os.makedirs(os.path.join(out, "parts"), exist_ok=True)
-    named, unit = read_parts(path, units)
+    notes = []
+    if path.lower().endswith(NATIVE):      # NX .prt: turn it into STEP first
+        tmp = tempfile.mkdtemp(prefix="prt2step_")
+        try:
+            step, notes = prt_to_step(path, tmp)
+            named, unit = read_parts(step, units)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        named, unit = read_parts(path, units)
     unit_mm = {"inch": 25.4, "foot": 304.8, "mm": 1.0, "cm": 10.0, "m": 1000.0}[unit]
     groups = group_parts(named, unit_mm)
-    report = dict(file=os.path.basename(path), units=unit, solids=len(named), unique_parts=0, parts=[], skipped=[], warnings=[])
+    report = dict(file=os.path.basename(path), units=unit, solids=len(named), unique_parts=0, parts=[], skipped=[], warnings=list(notes))
     items, part_dirs, sheets = [], [], []
     for g in groups:
         if g["skipped"]:
@@ -510,7 +521,7 @@ def convert(path, out_root, M, units=None):
 
 def main():
     ap = argparse.ArgumentParser(description="STEP file -> engineering drawings (DXF + PDF)")
-    ap.add_argument("files", nargs="+", help=".stp / .step files")
+    ap.add_argument("files", nargs="+", help=".stp / .step files, or Siemens NX .prt files")
     ap.add_argument("-o", "--out", default="drawings_out", help="output folder (default: drawings_out)")
     ap.add_argument("--units", choices=["mm", "inch", "cm", "m"], help="override the units declared in the file")
     ap.add_argument("--model", default=os.path.join(HERE, "models", "selector_combined.joblib"))

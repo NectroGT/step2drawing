@@ -46,6 +46,7 @@ The most useful corrections are parts unlike the ones already corrected, and par
 
 **Input**
 - Reads STEP files, from a single part up to a full assembly.
+- Reads Siemens NX `.prt` parts too, by converting them to STEP with the open-source [cadmpeg](https://github.com/cadmpeg/cadmpeg) converter. Its NX support is new, so compare an important part with NX; if the converter reports geometry it couldn't rebuild, the app warns you. Creo `.prt` files can't be read: export STEP from Creo.
 - Splits an assembly into parts and groups identical parts with a count.
 - Takes units from the file; you can override them.
 
@@ -91,6 +92,8 @@ The most useful corrections are parts unlike the ones already corrected, and par
 ## Use it in the browser
 
 Open the web app, upload a `.stp` / `.step` file, and download the PDF drawings plus a ZIP with the DXF files and BOM. Nothing to install. To run the same app on your own machine: `pip install -r requirements.txt gradio` then `python app.py`, and open http://127.0.0.1:7860.
+
+The first time an NX `.prt` file is opened, the app downloads cadmpeg 0.7.2 (about 90 MB) into `tools/cadmpeg/` and checks it against the release's published SHA-256. It is too large to keep in git. To fetch it ahead of time, run `python tools/install_cadmpeg.py`, or set `CADMPEG` to a copy installed elsewhere.
 
 ## 1. Install (once)
 

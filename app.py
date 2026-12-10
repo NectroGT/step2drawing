@@ -10,6 +10,7 @@ import joblib
 from convert import convert, redraw_part, rebuild_pdfs, finish_parts, HERE
 from s2d.compose import render
 from s2d.feedback import save_correction, list_corrections
+from s2d.native import NATIVE, NativeFileError
 
 # S2D_MODEL: try another model (e.g. models/selector_feedback.joblib) without installing it
 MODEL_PATH = os.environ.get("S2D_MODEL") or os.path.join(HERE, "models", "selector_combined.joblib")
@@ -55,31 +56,12 @@ EMPTY = ('<div class="s2d-empty"><div class="s2d-empty-icon">⌗</div>'
          'The parts list appears here and the sheet previews on the right.</p></div>')
 
 
-def prt_message(path):
-    """Explain how to get a STEP file out of the CAD program that saved a .prt file."""
-    with open(path, "rb") as fh:
-        head = fh.read(4096)
-    if head.startswith(b"SPLMSSTR") or b"UG_PART" in head:
-        cad = "Siemens NX"
-        how = "In NX choose File → Export → STEP, then upload the .stp file here."
-    elif head.startswith(b"#UGC") or b"Pro/ENGINEER" in head or b"Creo" in head:
-        cad = "PTC Creo"
-        how = "In Creo choose File → Save As → Save a Copy, set the type to STEP (*.stp), then upload that file here."
-    else:
-        return ("This .prt file isn't a CAD part this app recognises. "
-                "Export the part from your CAD program as STEP (.stp / .step) and upload that.")
-    return (f"This is a {cad} part file. Its format is closed, so the app can't read it directly. "
-            f"{how}")
-
-
 def run(step_file, units):
     if step_file is None:
-        raise gr.Error("Upload a .stp or .step file first.")
+        raise gr.Error("Upload a .stp / .step file or an NX .prt file first.")
     path = step_file if isinstance(step_file, str) else step_file.name
-    if path.lower().endswith(".prt"):
-        raise gr.Error(prt_message(path), duration=None)
-    if not path.lower().endswith((".stp", ".step")):
-        raise gr.Error("That isn't a STEP file (.stp / .step).")
+    if not path.lower().endswith((".stp", ".step") + NATIVE):
+        raise gr.Error("That isn't a STEP file (.stp / .step) or an NX part (.prt).")
     if os.path.getsize(path) > MAX_MB * 1024 * 1024:
         raise gr.Error(f"File is larger than {MAX_MB} MB.")
 
@@ -96,11 +78,17 @@ def run(step_file, units):
     force = (units, UNIT_MM[units]) if units in UNIT_MM else None
     try:
         out, r = convert(path, work, MODEL, force)
+    except NativeFileError as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise gr.Error(str(e), duration=None)
     except Exception as e:
         shutil.rmtree(work, ignore_errors=True)
         raise gr.Error(f"Conversion failed: {type(e).__name__}: {e}")
 
     files, previews = _outputs(out, r, render_assembly=True)
+    for w in r["warnings"]:
+        if w.startswith("The NX file"):
+            gr.Warning(w, duration=None)
     summary = _summary_html(r)
     _CACHE[key] = (files, previews, summary, out)
     while len(_CACHE) > _CACHE_MAX:
@@ -480,7 +468,8 @@ footer { display: none !important; }
 HERO = """
 <div class="s2d-hero">
   <div class="s2d-brand"><img src="__LOGO__" alt="ConnectIQ logo"><h1>ConnectIQ 3D <span>→</span> Engineering Drawing</h1></div>
-  <p>Upload a <code>.stp</code> / <code>.step</code> part or assembly and get a dimensioned drawing set back,
+  <p>Upload a <code>.stp</code> / <code>.step</code> part or assembly, or a Siemens NX <code>.prt</code> part,
+  and get a dimensioned drawing set back,
   as PDF and editable DXF.</p>
   <div class="s2d-chips">
     <span>Orthographic views + hidden lines</span><span>Auto-selected dimensions</span>
@@ -494,7 +483,7 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
     with gr.Row(equal_height=False):
         with gr.Column(scale=5, min_width=320):
             with gr.Group():
-                inp = gr.File(label="STEP file", file_types=[".stp", ".step", ".prt"], height=170)
+                inp = gr.File(label="STEP file or NX part (.prt)", file_types=[".stp", ".step", ".prt"], height=170)
                 units = gr.Dropdown(UNIT_CHOICES, value="From file", label="Units",
                                     info="Override only if the file declares the wrong units.")
             btn = gr.Button("Make drawings", variant="primary", size="lg")
