@@ -292,7 +292,8 @@ def _chamfers(comp, F):
         k = (zero[0], h, v, rv(dh), rv(dv))
         if k not in groups:
             a = min(P, key=lambda p: (p[h], p[v])); b = max(P, key=lambda p: (p[h], p[v]))
-            groups[k] = dict(view_axis=zero[0], h=h, v=v, dh=dh, dv=dv, n=0, p1=a, p2=b)
+            groups[k] = dict(view_axis=zero[0], h=h, v=v, dh=dh, dv=dv, n=0, p1=a, p2=b,
+                             mid={t: (a[t] + b[t]) / 2 for t in AX})     # where a callout's leader points
         groups[k]["n"] += 1
     # round parts: a chamfer on an outside edge (e.g. the end of a pin) is a short cone on the part's axis
     from OCP.GeomAbs import GeomAbs_Cone
@@ -322,8 +323,11 @@ def _chamfers(comp, F):
         p1 = {a: lo, o[0]: pc[o[0]] + r_out, o[1]: pc[o[1]]}; p2 = dict(p1); p2[a] = hi
         k = ("cone", a, rv(axial), rv(semi, 1))
         if k not in groups:
-            groups[k] = dict(view_axis=None, h=a, v=o[0], dh=axial, dv=axial * math.tan(math.radians(semi)),
-                             n=0, p1=p1, p2=p2, axial=a)
+            dv = axial * math.tan(math.radians(semi))
+            # the middle of the cone's slant edge as the side view shows it (that view: top for a y axis, else front)
+            r_ax = next(t for t in (("x", "y") if a == "y" else ("x", "z")) if t != a)
+            mid = dict(pc); mid[a] = (lo + hi) / 2; mid[r_ax] = pc[r_ax] + r_out - dv / 2
+            groups[k] = dict(view_axis=None, h=a, v=o[0], dh=axial, dv=dv, n=0, p1=p1, p2=p2, axial=a, mid=mid)
         groups[k]["n"] += 1
     return list(groups.values())
 
@@ -594,6 +598,8 @@ def candidates(F):
         # named by the view axis (flat chamfers) or the round part's axis (cones): stable, unlike the leg axis,
         # which for equal 45 deg legs comes down to rounding
         key_ax = ch.get("axial") or ch["view_axis"]
+        if ch.get("mid"):
+            anchor["mid"] = dict(ch["mid"])       # drawn as a callout on a leader pointing at the chamfer
         add(("cham", key_ax, rv(leg)), "chamfer", anchor, count=ch["n"], feat_size=leg / big, new_kind=5)
     # countersinks on hole diameters (thread-entry chamfers excluded)
     for (ax, dia), v in inc["csk"].items():

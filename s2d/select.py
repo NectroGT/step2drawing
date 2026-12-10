@@ -6,6 +6,12 @@ HV = {"front": {"x": "h", "z": "v"}, "top": {"x": "h", "y": "v"}, "right": {"y":
 ANGLES = [45, 135, 225, 315, 20, 160, 200, 340, 70, 110, 250, 290]
 
 
+def _num(v, places=2):
+    """A size as the dimensions show it: at most two decimals (one for angles), no trailing zeros."""
+    s = f"{v:.{places}f}".rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
 def p2(view, p):
     return {"front": (p["x"], p["z"]), "top": (p["x"], p["y"]), "right": (p["y"], p["z"])}[view]
 
@@ -31,6 +37,10 @@ def to_specs(sel):
                      name=json.dumps(c["key"]), side=side)
             if a.get("text"):                    # a dimension with its own wording
                 d["text"] = a["text"]
+            if a.get("mid"):                     # a chamfer: callout on a leader pointing at it, beside the part
+                dims.append(dict(view=view, kind="note", c=p2(view, a["mid"]), value=c["value"],
+                                 name=json.dumps(c["key"]), text=a.get("text") or "<>", angle=45))
+                continue
             if a.get("pitch_r"):                 # spacing of two fillets: dimension right next to them
                 k2 = 1 if kind == "h" else 0
                 d["at"] = min(d["p1"][k2], d["p2"][k2]) - 1.75 * a["pitch_r"]
@@ -59,9 +69,9 @@ def to_specs(sel):
                     cd, ca = c["csk"]
                     w = (cd - c["value"]) / 2
                     if cd <= 1.3 * c["value"] and abs(ca - 90) < 0.5:   # a small 45 deg cone is an edge chamfer
-                        txt += f" {w:g} X 45° CHAM"
+                        txt += f" {_num(w)} X 45° CHAM"
                     else:
-                        txt += f" CSK Ø{cd:g} X {ca:g}°"
+                        txt += f" CSK Ø{_num(cd)} X {_num(ca, 1)}°"
                 d = dict(view=view, kind="dia", c=p2(view, a["center"]), r=a["r"], value=c["value"],
                          name=json.dumps(c["key"]), angle=next_angle(view), text=txt)
                 if ax == "z" and c["internal"] and "hi" in a:      # the same size across the hole in the side view

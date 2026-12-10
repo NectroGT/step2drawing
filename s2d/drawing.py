@@ -181,8 +181,11 @@ _PROJ = {}
 SLOW_VIEW_SEC = 4.0     # an exact view slower than this: draw the part's other views the fast way
 PAGE_TEXT_MM = 3.0    # printed text height an enlarged sheet keeps (page grows A3 -> A2 -> A1 for it)
 # what describes a label position the layout tries (kept in label_pos.json, for learning placement later)
-LAYOUT_KEYS = ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push", "r")
+LAYOUT_KEYS = ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push", "r", "out")
 CALLOUT_TEXT = 0.8    # leader callout text height, as a fraction of the dimension text height
+MIN_TEXT_MM = 2.5     # smallest printed text worth reading (ISO 3098); below it a sheet moves to A2
+W_HIDDEN = 2.0        # layout cost of a hidden (dashed) edge through a label (a visible edge costs 4)
+W_CENTER = 1.5        # layout cost of a centre line through a label
 
 
 def _projected(shape):
@@ -367,6 +370,8 @@ def _label_text(dm, scl):
     if dm["kind"] == "ang":
         return (dm.get("text") or "<>").replace("<>", f'{dm["value"]:.1f}'.rstrip("0").rstrip(".") + "°")
     t = dm.get("text") or "<>"
+    if dm["kind"] == "note":
+        return t.replace("<>", v)
     if dm["kind"] == "rad":
         t = t.replace("R<>", "<>").replace("<>", "R" + v)
     return t.replace("<>", v)
@@ -584,16 +589,23 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                 else:
                     msp.add_lwpolyline([T(v, p) for p in g[1]], dxfattribs=dict(a, flags=128))  # dashes run on
 
-    # centre marks and centre lines
+    # centre marks and centre lines (also kept as segments: text should not sit on them)
+    center_segs = []
     for c in part.get("centers", []):
         (x, y), r = T(c["view"], c["c"]), c["r"]; e = r + th * 0.8
         msp.add_line((x - e, y), (x + e, y), dxfattribs={"layer": "CENTER"})
         msp.add_line((x, y - e), (x, y + e), dxfattribs={"layer": "CENTER"})
+        center_segs += [((x - e, y), (x + e, y)), ((x, y - e), (x, y + e))]
     for a in part.get("axes", []):
         if "circle" in a:
-            msp.add_circle(T(a["view"], a.get("center", (0, 0))), a["circle"], dxfattribs={"layer": "CENTER"})
+            cc_ = T(a["view"], a.get("center", (0, 0)))
+            msp.add_circle(cc_, a["circle"], dxfattribs={"layer": "CENTER"})
+            pts_ = [(cc_[0] + a["circle"] * math.cos(t_ * math.pi / 24), cc_[1] + a["circle"] * math.sin(t_ * math.pi / 24))
+                    for t_ in range(49)]
+            center_segs += list(zip(pts_[:-1], pts_[1:]))
         else:
             msp.add_line(T(a["view"], a["p1"]), T(a["view"], a["p2"]), dxfattribs={"layer": "CENTER"})
+            center_segs.append((T(a["view"], a["p1"]), T(a["view"], a["p2"])))
 
     # dimensions: each one is tried in a few positions; the first whose text collides with nothing wins
     def build_moved(dm):
@@ -616,7 +628,18 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             return msp.add_radius_dim(center=T(v, dm["c"]), radius=dm["r"], location=loc,
                                       text=(dm.get("text") or "<>").replace("R<>", "<>"),
                                       override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
+        if dm["kind"] == "note":
+            return note_leader(T(v, dm["c"]), loc, dm)
         return build(dict(dm, mv=None, loc=loc))     # an angle: its value on a leader from the arc
+
+    def note_leader(tip, loc, dm):
+        """A callout on a leader whose arrow touches the point tip (a chamfer): drawn as a radius dimension of a
+        tiny circle just behind the tip, which gives the same leader, arrow and text handling as the callouts."""
+        ux, uy = loc[0] - tip[0], loc[1] - tip[1]; n_ = math.hypot(ux, uy) or 1.0
+        eps = 1e-3 * th
+        return msp.add_radius_dim(center=(tip[0] - eps * ux / n_, tip[1] - eps * uy / n_), radius=eps, location=loc,
+                                  text=(dm.get("text") or "<>").replace("<>", _fmt(dm["value"])),
+                                  override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
 
     def build(dm):
         if dm.get("mv"):
@@ -692,6 +715,13 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             else:
                 d = msp.add_angular_dim_3p(base=base, center=c, p1=pa, p2=pb, text=txt,
                                            override=ds, dxfattribs={"layer": "DIM"})
+        elif dm["kind"] == "note":           # chamfer: a leader from the chamfer out past the part's outline
+            cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
+            bx0, by0, bx1, by1 = x0 + off[v][0], y0 + off[v][1], x1 + off[v][0], y1 + off[v][1]
+            tx = ((bx1 if ux > 0 else bx0) - cx) / ux if abs(ux) > 1e-6 else 1e9
+            ty = ((by1 if uy > 0 else by0) - cy) / uy if abs(uy) > 1e-6 else 1e9
+            t = (max(min(tx, ty), 0) if dm.get("out") else 0) + (2.0 + dm.get("push", 0)) * th
+            d = note_leader((cx, cy), (cx + t * ux, cy + t * uy), dm)
         elif dm.get("outside"):              # convex arc: text outside the part, leader onto the arc
             cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
             bx0, by0, bx1, by1 = x0 + off[v][0], y0 + off[v][1], x1 + off[v][0], y1 + off[v][1]
@@ -719,7 +749,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
 
     def tw(dm):                                       # rough text width
-        return max(2, len(str(dm.get("text") or "")) + len(f'{dm["value"]:g}')) * 0.62 * (cth if dm["kind"] in ("dia", "rad") else th)
+        return max(2, len(str(dm.get("text") or "")) + len(f'{dm["value"]:g}')) * 0.62 * (cth if dm["kind"] in ("dia", "rad", "note") else th)
 
     def variants(dm):
         k = dm["kind"]
@@ -761,6 +791,12 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                             for j in (0, 1, -1, 2, -2)]
         if dm.get("outside") or (dm.get("inside") and dm["r"] > 2.2 * th):
             return [dict(dm, angle=dm["angle"] + da, push=p) for p in (0, 1.5) for da in (0, 6, -6, 12, -12, 20, -20, 30, -30)]
+        if k == "note":                                 # away from the view's middle first, near then past the outline
+            v_ = dm["view"]; c_ = dm["c"]
+            base = math.degrees(math.atan2(c_[1] - (bb[v_][1] + bb[v_][3]) / 2, c_[0] - (bb[v_][0] + bb[v_][2]) / 2))
+            base = 45 * round(base / 45)
+            return [dict(dm, angle=base + da, out=o_, push=p) for o_ in (0, 1) for p in (0, 1.5)
+                    for da in (0, 30, -30, 60, -60, 90, -90, 135, -135, 180)]
         if k == "rad":                                  # aim at where the arc is actually drawn
             a0 = arc_angle(dm)
             if a0 is not None:
@@ -841,12 +877,13 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     def ovl(p, q):
         return max(0.0, min(p[2], q[2]) - max(p[0], q[0])) * max(0.0, min(p[3], q[3]) - max(p[1], q[1]))
 
-    def _segs(which):                                   # part edges as segments (sheet coordinates)
+    def _segs(which, n_=8):                             # part edges as segments (sheet coordinates)
         out_ = []
         for gv in views:
             for g in proj[gv][which]:
                 pts = [g[1], g[2]] if g[0] == "line" else (
-                    [(g[1][0] + g[2] * math.cos(t_ * math.pi / 8), g[1][1] + g[2] * math.sin(t_ * math.pi / 8)) for t_ in range(17)]
+                    [(g[1][0] + g[2] * math.cos(t_ * math.pi / n_), g[1][1] + g[2] * math.sin(t_ * math.pi / n_))
+                     for t_ in range(2 * n_ + 1)]
                     if g[0] == "circle" else g[1])
                 pts = [T(gv, p_) for p_ in pts]
                 out_ += list(zip(pts[:-1], pts[1:]))
@@ -862,14 +899,32 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     _GLO, _GHI = np.minimum(_GA, _GB), np.maximum(_GA, _GB)
     _TS = np.array([0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0])
 
-    def geo_hits(bx):                                   # vectorised seg_hits_box over all part edges
+    def _seg_set(s):
+        a_, b_ = _arr(s, 0), _arr(s, 1)
+        return a_, b_, np.minimum(a_, b_), np.maximum(a_, b_)
+
+    # for text clashes: circles in finer pieces, and hidden edges and centre lines too (they weigh less)
+    _TXT = {"edge": _seg_set(_segs(0, 24)), "hidden": _seg_set(_segs(1, 24)), "center": _seg_set(center_segs)}
+
+    def _n_hits(S_, bx):                                # how many segments of S_ pass through box bx (exact)
+        A_, B_, LO_, HI_ = S_
         x0_, y0_, x1_, y1_ = bx
-        m = (_GHI[:, 0] >= x0_) & (_GLO[:, 0] <= x1_) & (_GHI[:, 1] >= y0_) & (_GLO[:, 1] <= y1_)
+        m = (HI_[:, 0] >= x0_) & (LO_[:, 0] <= x1_) & (HI_[:, 1] >= y0_) & (LO_[:, 1] <= y1_)
         if not m.any():
             return 0
-        a, b = _GA[m], _GB[m]
-        px = a[:, :1] + _TS * (b[:, :1] - a[:, :1]); py = a[:, 1:] + _TS * (b[:, 1:] - a[:, 1:])
-        return int(((px >= x0_) & (px <= x1_) & (py >= y0_) & (py <= y1_)).any(axis=1).sum())
+        a, d = A_[m], B_[m] - A_[m]
+        t0 = np.zeros(len(a)); t1 = np.ones(len(a)); ok = np.ones(len(a), bool)
+        for p_, q_ in ((-d[:, 0], a[:, 0] - x0_), (d[:, 0], x1_ - a[:, 0]), (-d[:, 1], a[:, 1] - y0_), (d[:, 1], y1_ - a[:, 1])):
+            z = np.abs(p_) < 1e-12
+            ok &= ~(z & (q_ < 0))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r_ = np.where(z, 0.0, q_ / np.where(z, 1.0, p_))
+            t0 = np.where(~z & (p_ < 0), np.maximum(t0, r_), t0)
+            t1 = np.where(~z & (p_ > 0), np.minimum(t1, r_), t1)
+        return int((ok & (t0 <= t1)).sum())
+
+    def geo_hits(bx, kind="edge"):                      # part edges (or hidden edges, centre lines) through bx
+        return _n_hits(_TXT[kind], bx)
 
     def _orient(p, q, r):
         return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
@@ -927,7 +982,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
     by_view = {}
     # fixed-position dimensions first (their extension lines cannot move), movable callouts last
-    order = {"h": 0, "v": 0, "ang": 1, "rad": 2, "dia": 2}
+    order = {"h": 0, "v": 0, "ang": 1, "rad": 2, "dia": 2, "note": 2}
     view_boxes = [(bb[gv][0] + off[gv][0], bb[gv][1] + off[gv][1], bb[gv][2] + off[gv][0], bb[gv][3] + off[gv][1])
                   for gv in views]
 
@@ -936,7 +991,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
 
     def gather(others):
         return ([q for it in others for q in it["boxes"]], [s for it in others for s in it["segs"]],
-                [s for it in others if it["dm"]["kind"] in ("dia", "rad") or it["cand"].get("loc") for s in it["segs"]],
+                [s for it in others if it["dm"]["kind"] in ("dia", "rad", "note") or it["cand"].get("loc") for s in it["segs"]],
                 [q for it in others for q in it.get("arrows", ())])
 
     def score_of(dm, cand, boxes, segs, others, tally=None, arrows=(), ctx=None):
@@ -950,7 +1005,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             score += sum(100.0 * (1 + ovl(bx, q)) for q in o_boxes if ovl(bx, q) > 0)
             m = sum(1 for a, b in o_segs if seg_hits_box(a, b, bx))   # another dimension's line through this text
             g = geo_hits(bx)                                           # a part edge through this text
-            score += 6.0 * m + 4.0 * g
+            gh, gc = geo_hits(bx, "hidden"), geo_hits(bx, "center")    # a hidden edge or centre line through it
+            score += 6.0 * m + 4.0 * g + W_HIDDEN * gh + W_CENTER * gc
+            t["hidden_through_text"] = t.get("hidden_through_text", 0) + gh
+            t["center_through_text"] = t.get("center_through_text", 0) + gc
             t["text_on_text"] = t.get("text_on_text", 0) + n
             t["line_through_text"] = t.get("line_through_text", 0) + m
             t["edge_through_text"] = t.get("edge_through_text", 0) + g
@@ -972,7 +1030,13 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
                                    cand["c"][1] + cand["r"] * math.sin(math.radians(cand["angle"]))))
             if not on_geo(tip, 0.3 * th):
                 score += 500.0
-        if dm["kind"] in ("dia", "rad") or cand.get("loc"):   # leaders: no crossing other leaders, short across the part
+        if dm["kind"] == "note" and boxes:               # a chamfer callout belongs next to its chamfer
+            tip = T(cand["view"], cand["c"]); q = boxes[0]
+            gap_ = math.hypot(max(q[0] - tip[0], 0, tip[0] - q[2]), max(q[1] - tip[1], 0, tip[1] - q[3])) / th
+            score += 1.5 * max(gap_ - 3.0, 0)
+            for a, b in segs:
+                score += 2.0 * geo_cross(a, b)           # its leader over the part's edges reads badly
+        if dm["kind"] in ("dia", "rad", "note") or cand.get("loc"):   # leaders: no crossing other leaders, short across the part
             for a, b in segs:
                 k = sum(1 for c_, e_ in o_segs if seg_cross(a, b, c_, e_))
                 kl = sum(1 for c_, e_ in o_lead if seg_cross(a, b, c_, e_))   # leader over leader reads worst
@@ -1465,9 +1529,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             PS, k_paper = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th, page=pg)
             if k_paper >= want * 0.999:
                 break
-    elif PS < 1:                             # too big for A3 at full size: an A2 page if it fits there at 1:1
+    elif PS < 1:                             # too big for A3 at full size: an A2 page if it fits there at 1:1,
         PS2, k2 = plot_scale(X1 - X0, Y1 - Y0, unit_mm, SCL, text_h=th, page=PAGES[1])
-        if PS2 >= 1:
+        small = CALLOUT_TEXT * th * k_paper < MIN_TEXT_MM - 1e-9     # or if A3 prints the text too small to read
+        if PS2 >= 1 or (small and PS2 > PS):
             page, PS, k_paper = PAGES[1], PS2, k2
     doc.header["$USERR1"] = k_paper
     doc.header["$USERR2"], doc.header["$USERR3"] = page
