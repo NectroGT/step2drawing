@@ -55,10 +55,29 @@ EMPTY = ('<div class="s2d-empty"><div class="s2d-empty-icon">⌗</div>'
          'The parts list appears here and the sheet previews on the right.</p></div>')
 
 
+def prt_message(path):
+    """Explain how to get a STEP file out of the CAD program that saved a .prt file."""
+    with open(path, "rb") as fh:
+        head = fh.read(4096)
+    if head.startswith(b"SPLMSSTR") or b"UG_PART" in head:
+        cad = "Siemens NX"
+        how = "In NX choose File → Export → STEP, then upload the .stp file here."
+    elif head.startswith(b"#UGC") or b"Pro/ENGINEER" in head or b"Creo" in head:
+        cad = "PTC Creo"
+        how = "In Creo choose File → Save As → Save a Copy, set the type to STEP (*.stp), then upload that file here."
+    else:
+        return ("This .prt file isn't a CAD part this app recognises. "
+                "Export the part from your CAD program as STEP (.stp / .step) and upload that.")
+    return (f"This is a {cad} part file. Its format is closed, so the app can't read it directly. "
+            f"{how}")
+
+
 def run(step_file, units):
     if step_file is None:
         raise gr.Error("Upload a .stp or .step file first.")
     path = step_file if isinstance(step_file, str) else step_file.name
+    if path.lower().endswith(".prt"):
+        raise gr.Error(prt_message(path), duration=None)
     if not path.lower().endswith((".stp", ".step")):
         raise gr.Error("That isn't a STEP file (.stp / .step).")
     if os.path.getsize(path) > MAX_MB * 1024 * 1024:
@@ -475,7 +494,7 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
     with gr.Row(equal_height=False):
         with gr.Column(scale=5, min_width=320):
             with gr.Group():
-                inp = gr.File(label="STEP file", file_types=[".stp", ".step"], height=170)
+                inp = gr.File(label="STEP file", file_types=[".stp", ".step", ".prt"], height=170)
                 units = gr.Dropdown(UNIT_CHOICES, value="From file", label="Units",
                                     info="Override only if the file declares the wrong units.")
             btn = gr.Button("Make drawings", variant="primary", size="lg")
