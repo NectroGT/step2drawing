@@ -9,6 +9,26 @@ plot_scale() picks that scale when a drawing is made; the drawing stores the pap
 the DXF header ($USERR1) so the plot uses exactly the scale the title block states.
 """
 import math
+import os
+
+LOGO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "logo.png")
+
+
+def add_logo(doc, x0, y0, x1, y1, pad=0.1):
+    """The company logo as a DXF IMAGE, fitted (square, centred) in the box x0..x1, y0..y1 of the title block."""
+    if not os.path.exists(LOGO):
+        return
+    from PIL import Image
+    with Image.open(LOGO) as im:
+        px = im.size
+    w, h = (x1 - x0) * (1 - 2 * pad), (y1 - y0) * (1 - 2 * pad)
+    s = min(w / px[0], h / px[1])
+    w, h = px[0] * s, px[1] * s
+    if "LOGO" not in doc.layers:
+        doc.layers.add("LOGO", color=7)
+    idef = doc.add_image_def(filename=LOGO, size_in_pixel=px)
+    doc.modelspace().add_image(idef, insert=((x0 + x1 - w) / 2, (y0 + y1 - h) / 2), size_in_units=(w, h),
+                               dxfattribs={"layer": "LOGO"})
 
 PAGE = (420.0, 297.0)                    # A3 landscape, mm
 PAGES = [PAGE, (594.0, 420.0), (841.0, 594.0)]   # A3, A2, A1: bigger pages for enlarged sheets
@@ -51,7 +71,7 @@ _VA = {"TOP": "top", "MIDDLE": "center", "BOTTOM": "bottom"}
 def _collect(doc):
     """Flatten modelspace (dimensions and arrow blocks included) into drawable items per layer."""
     from ezdxf import path as ezpath
-    items = dict(poly=[], arc=[], fill=[], text=[])
+    items = dict(poly=[], arc=[], fill=[], text=[], image=[])
 
     def walk(e, parent=None):
         t = e.dxftype(); L = e.dxf.layer
@@ -97,6 +117,11 @@ def _collect(doc):
             va = ("top", "center", "bottom")[(ap - 1) // 3]; ha = ("left", "center", "right")[(ap - 1) % 3]
             ins = e.dxf.insert
             items["text"].append((L, _text(e), (ins.x, ins.y), e.dxf.char_height, e.get_rotation(), ha, va))
+        elif t == "IMAGE":
+            idef = e.image_def
+            ins, u, v, sz = e.dxf.insert, e.dxf.u_pixel, e.dxf.v_pixel, e.dxf.image_size
+            if idef is not None and os.path.exists(idef.dxf.filename):
+                items["image"].append((idef.dxf.filename, (ins.x, ins.y, ins.x + u.x * sz.x, ins.y + v.y * sz.y)))
         # POINT (definition points) and anything else: not plotted
 
     for e in doc.modelspace():
@@ -133,6 +158,10 @@ def draw(ax, doc, k):
                          linestyle=(0, tuple(d * PT for d in dash)) if dash else "solid"))
     if it["fill"]:
         ax.add_collection(PolyCollection([p for _, p in it["fill"]], facecolors="black", edgecolors="none"))
+    for fn, (a0, b0, a1, b1) in it["image"]:
+        import matplotlib.image as mpimg
+        ax.imshow(mpimg.imread(fn), extent=(a0, a1, b0, b1), origin="upper", interpolation="antialiased", zorder=0)
+    ax.set_aspect("auto")
     for L, s, p, h, rot, ha, va in it["text"]:
         if not s.strip():
             continue

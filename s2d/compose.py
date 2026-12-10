@@ -60,6 +60,9 @@ def compose(cells, out_dxf, sheet=(420, 297), parts=(), title_lines=(), table_bo
     for i, s in enumerate(title_lines):
         msp.add_text(s, height=3.0 if i == 0 else 2.4, dxfattribs={"layer": "TEXT"}).set_placement(
             (x0 + 2, y0 + tb_h - 1.5 - i * 5.5), align=TextEntityAlignment.TOP_LEFT)
+    from s2d.pdfout import add_logo                  # logo at the right end of the title block
+    msp.add_line((x1 - tb_h, y0), (x1 - tb_h, y0 + tb_h), dxfattribs={"layer": "BORDER"})
+    add_logo(doc, x1 - tb_h, y0, x1, y0 + tb_h)
     y = y0 + tb_h
     for row in rows:                    # header at the bottom, items stacked above (standard BOM order)
         x = x0

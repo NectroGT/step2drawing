@@ -1431,7 +1431,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     lines = lambda sc: [f"PART: {part_id}   FAMILY: {part['family'].upper()}",
                         f"UNITS: {units.upper()}   SCALE: {sc}   THIRD ANGLE PROJECTION",
                         "UNLESS NOTED: TOL ±0.1   MATERIAL: AL 6061-T6"]
-    tbw = max(42 * th, max(len(t) for t in lines("1:100")) * 0.72 * th + 2 * th)   # wide enough for its text
+    tbw = max(42 * th, max(len(t) for t in lines("1:100")) * 0.72 * th + 2 * th) + 6 * th   # its text + the logo
     X0 = min(X0, X1 - tbw - 2 * th)          # keep the title block inside the border
     # the scale the sheet is printed at on A3, stated in the title block and kept in the DXF for the PDF plot
     from s2d.pdfout import PAGE, PAGES
@@ -1454,6 +1454,9 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
     for i, s in enumerate(lines(scale_text(PS))):
         msp.add_text(s, height=th * 0.9, dxfattribs={"layer": "TEXT"}).set_placement(
             (tx + th, Y0 + 6 * th - (i + 1) * 1.8 * th), align=TextEntityAlignment.BOTTOM_LEFT)
+    from s2d.pdfout import add_logo                  # logo in its own cell at the right end of the title block
+    msp.add_line((X1 - 6 * th, Y0), (X1 - 6 * th, Y0 + 6 * th), dxfattribs={"layer": "BORDER"})
+    add_logo(doc, X1 - 6 * th, Y0, X1, Y0 + 6 * th)
     doc.saveas(dxf_path)
     DOCS[os.path.abspath(dxf_path)] = doc
     # where each label is on the sheet, so the web app can tell which one was clicked and where it was put

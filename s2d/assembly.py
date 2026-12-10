@@ -142,6 +142,9 @@ def make_assembly_drawing(items, dxf_path, png_path=None, title="ASSEMBLY", unit
                            f"SHEET {sheet}   DIMENSIONS: OVERALL ONLY"]):
         msp.add_text(s, height=th * 0.9, dxfattribs={"layer": "TEXT"}).set_placement(
             (tx + th, Y0 + tbh - (i + 1) * 1.8 * th), align=TextEntityAlignment.BOTTOM_LEFT)
+    from s2d.pdfout import add_logo                  # logo at the right end of the title block
+    msp.add_line((X1 - tbh, Y0), (X1 - tbh, Y0 + tbh), dxfattribs={"layer": "BORDER"})
+    add_logo(doc, X1 - tbh, Y0, X1, Y0 + tbh)
     # parts list, stacked above the title block (header at the bottom, as is customary)
     y = Y0 + tbh
     rows = [("ITEM", "QTY", "PART NAME", "DESCRIPTION / SIZE")] + \
