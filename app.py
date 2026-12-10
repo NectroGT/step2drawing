@@ -438,6 +438,13 @@ footer { display: none !important; }
     linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
   background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
 }
+.s2d-theme { position: absolute; top: 16px; right: 18px; z-index: 2; cursor: pointer; font: inherit; font-size: 13px;
+  padding: 6px 12px; border-radius: 999px; color: #e6eefc !important; background: rgba(255,255,255,.10) !important;
+  border: 1px solid rgba(255,255,255,.28) !important; }
+.s2d-theme:hover { background: rgba(255,255,255,.18) !important; }
+.s2d-theme span { color: inherit !important; }
+.s2d-theme-light { display: inline; } .s2d-theme-dark { display: none; }
+.dark .s2d-theme-light { display: none; } .dark .s2d-theme-dark { display: inline; }
 .s2d-brand { display: flex; align-items: center; gap: 14px; margin: 0 0 6px; }
 .s2d-brand img { width: 52px; height: 52px; flex: none; }
 .s2d-hero h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.01em; color: #fff; }
@@ -488,15 +495,42 @@ footer { display: none !important; }
 .s2d-footer { text-align: center; font-size: 12.5px; color: var(--body-text-color-subdued); padding: 8px 0 4px; }
 
 @media (max-width: 720px) {
-  .s2d-hero { padding: 22px 18px; }
+  .s2d-hero { padding: 56px 18px 22px; }
   .s2d-hero h1 { font-size: 22px; }
   .s2d-brand img { width: 40px; height: 40px; }
   .s2d-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 """
 
+# Dark mode by default; the hero's button switches and the choice is remembered in this browser.
+# Gradio follows the system theme and re-applies it when that changes, so the chosen mode is held on <body>.
+THEME_JS = """
+<script>
+(() => {
+  const KEY = "s2d-theme";
+  const want = () => localStorage.getItem(KEY) || "dark";
+  const apply = () => {
+    const dark = want() === "dark", b = document.body;
+    if (b && b.classList.contains("dark") !== dark) b.classList.toggle("dark", dark);
+  };
+  const start = () => {
+    apply();
+    new MutationObserver(apply).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest || !e.target.closest("#s2d-theme")) return;
+      localStorage.setItem(KEY, want() === "dark" ? "light" : "dark");
+      apply();
+    });
+  };
+  if (document.body) start(); else document.addEventListener("DOMContentLoaded", start);
+})();
+</script>
+"""
+
 HERO = """
 <div class="s2d-hero">
+  <button id="s2d-theme" class="s2d-theme" type="button" title="Switch between dark and light mode">
+    <span class="s2d-theme-dark">☀ Light mode</span><span class="s2d-theme-light">☾ Dark mode</span></button>
   <div class="s2d-brand"><img src="__LOGO__" alt="ConnectIQ logo"><h1>ConnectIQ 3D <span>→</span> Engineering Drawing</h1></div>
   <p>Upload a <code>.stp</code> / <code>.step</code> part or assembly, an IGES <code>.igs</code> file, or a Siemens NX <code>.prt</code> part,
   and get a dimensioned drawing set back,
@@ -590,4 +624,4 @@ with gr.Blocks(title="ConnectIQ 3D to Engineering Drawing") as demo:
         rebuild, [out_state, dirty], [out_files, gallery, gr.State(), dirty], show_progress="hidden")
 
 if __name__ == "__main__":
-    demo.queue(max_size=20).launch(theme=THEME, css=CSS, favicon_path=os.path.join(HERE, "assets", "favicon.png"))
+    demo.queue(max_size=20).launch(theme=THEME, css=CSS, head=THEME_JS, favicon_path=os.path.join(HERE, "assets", "favicon.png"))
