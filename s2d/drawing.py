@@ -207,6 +207,8 @@ CALLOUT_TEXT = 0.8    # leader callout text height, as a fraction of the dimensi
 MIN_TEXT_MM = 2.5     # smallest printed text worth reading (ISO 3098); below it a sheet moves to A2
 W_HIDDEN = 2.0        # layout cost of a hidden (dashed) edge through a label (a visible edge costs 4)
 W_CENTER = 1.5        # layout cost of a centre line through a label
+W_LEADER_IN = 2.0     # layout cost per text height of a callout leader running over a view
+W_INSIDE = 15.0       # layout cost of a callout's text sitting on a view (callouts go outside the part if they can)
 
 
 def _projected(shape):
@@ -728,6 +730,11 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             else:                            # short callout: leader out of the circle, horizontal text
                 cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
                 t = dm["r"] + (2.0 + dm.get("push", 0)) * th
+                if dm.get("out"):            # the value past the view's edge, on a leader out of the hole
+                    bx0, by0, bx1, by1 = x0 + off[v][0], y0 + off[v][1], x1 + off[v][0], y1 + off[v][1]
+                    tx = ((bx1 if ux > 0 else bx0) - cx) / ux if abs(ux) > 1e-6 else 1e9
+                    ty = ((by1 if uy > 0 else by0) - cy) / uy if abs(uy) > 1e-6 else 1e9
+                    t = max(min(tx, ty), dm["r"]) + (1.5 + dm.get("push", 0)) * th
                 d = msp.add_diameter_dim(center=(cx, cy), radius=dm["r"], location=(cx + t * ux, cy + t * uy),
                                          text=txt, override=dict(dsc, dimtoh=1, dimtix=0), dxfattribs={"layer": "DIM"})
         elif dm["kind"] == "ang":
@@ -754,7 +761,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             ty = ((by1 if uy > 0 else by0) - cy) / uy if abs(uy) > 1e-6 else 1e9
             t = (max(min(tx, ty), 0) if dm.get("out") else 0) + (2.0 + dm.get("push", 0)) * th
             d = note_leader((cx, cy), (cx + t * ux, cy + t * uy), dm)
-        elif dm.get("outside"):              # convex arc: text outside the part, leader onto the arc
+        elif dm.get("outside") or dm.get("out"):   # text outside the part (past the view), leader onto the arc
             cx, cy = T(v, dm["c"]); ux, uy = math.cos(math.radians(dm["angle"])), math.sin(math.radians(dm["angle"]))
             bx0, by0, bx1, by1 = x0 + off[v][0], y0 + off[v][1], x1 + off[v][0], y1 + off[v][1]
             tx = ((bx1 if ux > 0 else bx0) - cx) / ux if abs(ux) > 1e-6 else 1e9
@@ -822,7 +829,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             return first + [dict(dm, stack=j, dir=s, **o) for s in dirs for o in ({}, {"down": 1}, {"up": 1})
                             for j in (0, 1, -1, 2, -2)]
         if dm.get("outside") or (dm.get("inside") and dm["r"] > 2.2 * th):
-            return [dict(dm, angle=dm["angle"] + da, push=p) for p in (0, 1.5) for da in (0, 6, -6, 12, -12, 20, -20, 30, -30)]
+            out = [dict(dm, angle=dm["angle"] + da, push=p) for p in (0, 1.5) for da in (0, 6, -6, 12, -12, 20, -20, 30, -30)]
+            if not dm.get("outside"):                     # a hollow: its value outside the part first
+                out = [dict(c_, out=1) for c_ in out] + out
+            return out
         if k == "note":                                 # away from the view's middle first, near then past the outline
             v_ = dm["view"]; c_ = dm["c"]
             base = math.degrees(math.atan2(c_[1] - (bb[v_][1] + bb[v_][3]) / 2, c_[0] - (bb[v_][0] + bb[v_][2]) / 2))
@@ -832,8 +842,10 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
         if k == "rad":                                  # aim at where the arc is actually drawn
             a0 = arc_angle(dm)
             if a0 is not None:
-                return [dict(dm, angle=a0 + da, push=p) for p in (0, 2.0) for da in (0, 10, -10, 20, -20, 35, -35)]
-        return [dict(dm, angle=dm["angle"] + da, push=p) for p in (0, 2.0) for da in (0, 30, -30, 60, -60, 90, -90, 135, -135, 180)]
+                out = [dict(dm, angle=a0 + da, push=p) for p in (0, 2.0) for da in (0, 10, -10, 20, -20, 35, -35)]
+                return [dict(c_, out=1) for c_ in out] + out      # outside the part first
+        out = [dict(dm, angle=dm["angle"] + da, push=p) for p in (0, 2.0) for da in (0, 30, -30, 60, -60, 90, -90, 135, -135, 180)]
+        return [dict(c_, out=1) for c_ in out] + out              # outside the part first
 
     def on_geo(p, tol):                                 # is sheet point p on a drawn part edge?
         if not len(_AA):
@@ -1047,8 +1059,12 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             k = sum(1 for q in o_arrows if ovl(bx, q) > 0)              # an arrowhead touching this text
             score += 6.0 * k
             t["arrow_on_text"] = t.get("arrow_on_text", 0) + k
-            if is_free(dm):
+            if is_free(dm) or cand.get("out"):
                 score += sum(20.0 for q in view_boxes if ovl(bx, q) > 0)
+            elif dm["kind"] in ("dia", "rad", "note", "ang"):         # callouts belong outside the part
+                kin = sum(1 for q in view_boxes if ovl(bx, q) > 0)
+                score += W_INSIDE * kin
+                t["callout_on_view"] = t.get("callout_on_view", 0) + kin
         for a, b in segs:                                # this dimension's lines through the other text
             m = sum(1 for q in o_boxes if seg_hits_box(a, b, q))
             score += 6.0 * m
@@ -1069,11 +1085,23 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             for a, b in segs:
                 score += 2.0 * geo_cross(a, b)           # its leader over the part's edges reads badly
         if dm["kind"] in ("dia", "rad", "note") or cand.get("loc"):   # leaders: no crossing other leaders, short across the part
+            lin = 0.0                                    # leader length over the views, in text heights
             for a, b in segs:
                 k = sum(1 for c_, e_ in o_segs if seg_cross(a, b, c_, e_))
                 kl = sum(1 for c_, e_ in o_lead if seg_cross(a, b, c_, e_))   # leader over leader reads worst
                 score += 4.0 * k + 8.0 * kl + 0.5 * geo_cross(a, b)
                 t["leaders_crossing"] = t.get("leaders_crossing", 0) + kl
+                if cand.get("out"):                          # taken outside: only worth it if it gets out cleanly
+                    score += 2.5 * geo_cross(a, b)
+                if dm["kind"] in ("dia", "rad", "note"):     # a long leader across the part reads badly
+                    L_ = math.hypot(b[0] - a[0], b[1] - a[1])
+                    for q in view_boxes:
+                        c_ = clip(a, b, q)
+                        if c_:
+                            lin += (c_[1] - c_[0]) * L_ / th
+            score += W_LEADER_IN * lin
+            if cand.get("out") and lin > 8.0:                # outside, but only by a short leader
+                score += 200.0
         return score
 
     def clip(a, b, bx):
@@ -1197,7 +1225,7 @@ def make_drawing(part, part_id, dxf_path, png_path=None, frame=True, _shift=None
             score = score_of(dm, cand, boxes, segs, others, arrows=arrows, ctx=ctx)
             log_try(dm, cand, boxes, score, tried)
             if _DEBUG:
-                print("  ", cand["name"], {k: cand.get(k) for k in ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push") if cand.get(k) is not None}, round(score, 1))
+                print("  ", cand["name"], {k: cand.get(k) for k in ("loc", "dir", "stack", "down", "up", "shift", "tier", "angle", "push", "out") if cand.get(k) is not None}, round(score, 1))
             if best is None or score < best["score"]:
                 if best is not None and best["d"] is not None:
                     _drop(best["d"])
